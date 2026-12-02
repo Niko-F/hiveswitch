@@ -187,8 +187,11 @@ default power limit).
   flight sheet's power limit: the flight sheet's OC is tuned for its own algo.
 - A coin's own OC (on its line) wins over its algo's `oc` line.
 - Measured hashrates are tied to the applied OC values: change an algo's OC and the old
-  measurements of its coins are ignored until they are benchmarked again (`--bench COIN`, or
-  `autobench on`). Moving the flight sheet OC into an `oc` line with the same values keeps them.
+  measurements of its coins are ignored. The coin being mined needs no benchmark: it keeps
+  running after `miner restart` and is measured again while it mines (its new hashrate counts
+  after 30 min; it is not switched away meanwhile). Other coins of that algo are benchmarked
+  again (`autobench`, or `--bench COIN`). Moving the flight sheet OC into an `oc` line with the
+  same values keeps the measurements.
 - If the miner stops hashing after an NVIDIA driver error (`Xid` in `dmesg`, typically a too
   high core clock), hiveswitch says so in the log and in a HiveOS message and restarts the
   miner at once on the same pool (a GPU error is not a pool failure). Lower the OC of that
