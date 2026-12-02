@@ -1,0 +1,8 @@
+config.ini
+state.json
+state.json.tmp
+*.log
+*.log.*
+__pycache__/
+dist/
+legacy-api/

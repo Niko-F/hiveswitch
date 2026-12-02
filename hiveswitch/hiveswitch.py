@@ -1,0 +1,3115 @@
+#!/usr/bin/env python3
+"""hiveswitch - profit-switching wrapper miner for HiveOS.
+
+Installed as a HiveOS *custom miner*. It runs real miners (KRig, ...) as child
+processes, mines the most profitable configured coin, and relays the child's
+stats to the HiveOS agent. No HiveOS API token needed, works on free farms.
+
+Standard library only, Python 3.8+ (HiveOS ships 3.10).
+
+  hiveswitch.py --config FILE [--api-port PORT]   # daemon (started by h-run.sh)
+  hiveswitch.py --config FILE --rank              # print profitability ranking and exit
+"""
+
+import argparse
+import hashlib
+import json
+import logging
+import os
+import re
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+VERSION = "1.0.0"
+USER_AGENT = "hiveswitch/" + VERSION
+WTM_COINS_URL = "https://whattomine.com/coins.json"
+# BTC price in USD, to show profits in $/day (first answering source wins)
+BTC_USD_SOURCES = (
+    ("https://api.coinbase.com/v2/prices/BTC-USD/spot", lambda d: d["data"]["amount"]),
+    ("https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd", lambda d: d["bitcoin"]["usd"]),
+)
+HERE = os.path.dirname(os.path.abspath(__file__))
+# Outside the package dir: HiveOS deletes the package dir when (re)installing it.
+DATA_DIR = os.environ.get("HIVESWITCH_DATA", os.path.join(os.path.dirname(HERE), "hiveswitch-data"))
+RIG_CONF = "/hive-config/rig.conf"
+CHILD_API_PORT = 40211
+
+log = logging.getLogger("hiveswitch")
+
+PREFIXES = {"": 1.0, "K": 1e3, "M": 1e6, "G": 1e9, "T": 1e12, "P": 1e15, "E": 1e18}
+
+
+class HiveSwitchError(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------- #
+# Miner adapters
+# --------------------------------------------------------------------------- #
+# Each adapter knows how to download a miner, build its command line and read
+# its stats. "stats": "hiveos" means the miner serves GET /hiveos returning
+# {"khs": ..., "stats": {...}} already in HiveOS format.
+
+MINERS = {
+    "krig": {
+        "version": "1.8.2",
+        "url": "https://github.com/kryptex/krig-miner/releases/download/v{version}/krig-miner-{version}.hiveos.tar.gz",
+        "sha256": "a9ce64bb155856f310aad3f50653920f6325c7a13f4f285cf1b2d8ce426de106",
+        "binary": "krig-miner",
+        "lib_dir": "lib",
+        "algos": ["pearlhash"],
+        "args": lambda job, port: ["--url", job["url"], "--user", job["user"], "--password", job.get("pass") or "x",
+                                   "--api-host", "127.0.0.1", "--api-port", str(port)] + job.get("extra_args", []),
+        "stats": "hiveos",
+    },
+    # Multi-algo miner for the alternatives to Pearl. Pearl itself stays on KRig
+    # (0% fee vs 3% in SRBMiner); force "miner": "srbminer" on a coin to override.
+    "srbminer": {
+        "version": "3.9.2",
+        "url": "https://github.com/doktor83/SRBMiner-Multi/releases/download/{version}/"
+               "SRBMiner-Multi-{version_dash}-Linux.tar.gz",
+        "sha256": "c358fea20d6ae4d48445d8ad25d8b7bd5aaf6f30270bd3f13b2b8ac3ef701a55",
+        "binary": "SRBMiner-MULTI",
+        "lib_dir": None,
+        # GPU algorithms of SRBMiner-MULTI 3.9.2 (README table, AMD/NVIDIA columns)
+        "algos": ["progpow_epic", "evrprogpow", "qhash", "autolykos2", "kawpow", "etchash", "ethash", "fishhash",
+                  "progpow_zano", "firopow", "meowpow", "xelishashv3", "heavyhash", "blake3_decred", "phihash",
+                  "oggpow", "verthash", "xhash", "sha256d_csd", "cryptonight_gpu", "quantus", "noid",
+                  "pearlhash"],
+        "args": lambda job, port: ["--algorithm", job["algo"]] + srb_pool_args(job) + [
+            "--disable-cpu", "--api-enable", "--api-port", str(port)] + job.get("extra_args", []),
+        "stats": "srbminer",
+    },
+    # NVIDIA only. Algorithms and options from the Rigel 1.23.2 README and example scripts.
+    "rigel": {
+        "version": "1.23.2",
+        "url": "https://github.com/rigelminer/rigel/releases/download/{version}/rigel-{version}-linux.tar.gz",
+        "sha256": "eae492ffb64aeb4ab4ba7e66631567984a31d5adb1ef547bda6601aee1793f0d",
+        "binary": "rigel",
+        "lib_dir": None,
+        "algos": ["abelian", "alephium", "autolykos2", "etchash", "ethash", "fishhash", "karlsenhashv2", "kawpow",
+                  "nexapow", "octopus", "progpowz", "sha256ton", "sha3x", "sha512256d", "xelishashv3"],
+        "args": lambda job, port: rigel_args(job, port),
+        "stats": "rigel",
+        "nvidia_only": True,
+    },
+    # NVIDIA and AMD. Algorithm names from the lolMiner 1.98a example scripts and README.
+    "lolminer": {
+        "version": "1.98a",
+        "url": "https://github.com/Lolliedieb/lolMiner-releases/releases/download/{version}/"
+               "lolMiner_v{version}_Lin64.tar.gz",
+        "sha256": "0b8078299654a12846e4967f1db3506409cfb8b1031687a910965d1a99c6f270",
+        "binary": "lolMiner",
+        "lib_dir": None,
+        "algos": ["alephium", "autolykos2", "etchash", "ethash", "fishhash", "zelhash", "karlsenhashv2", "nexapow",
+                  "octopus", "pyrinhashv2", "sha512256d", "ubqhash", "sha3x", "ethashb3"],
+        "args": lambda job, port: lolminer_args(job, port),
+        "stats": "lolminer",
+    },
+}
+
+# coins Rigel wants named with --coin (README: "Supported coins")
+RIGEL_COINS = {"kawpow": ("RVN", "QUAI", "XNA"), "ethash": ("ETHW", "OCTA", "XPB"), "autolykos2": ("ERG",)}
+LOLMINER_ALGOS = {"alephium": "ALEPH", "autolykos2": "AUTOLYKOS2", "etchash": "ETCHASH", "ethash": "ETHASH",
+                  "fishhash": "FISHHASH", "zelhash": "FLUX", "karlsenhashv2": "KARLSENV2", "nexapow": "NEXA",
+                  "octopus": "OCTOPUS", "pyrinhashv2": "PYRINV2", "sha512256d": "RADIANT", "ubqhash": "UBQHASH",
+                  "sha3x": "SHA3X", "ethashb3": "ETHASHB3"}
+
+
+def rigel_args(job, port):
+    url = job["url"] if "://" in job["url"] else "stratum+tcp://" + job["url"]
+    args = ["-a", job["algo"], "-o", url, "-u", job["user"]]
+    if job.get("key") in RIGEL_COINS.get(job["algo"], ()):
+        args += ["--coin", job["key"].lower()]
+    if job.get("pass") and job["pass"] != "x":
+        args += ["-p", job["pass"]]
+    # hiveswitch restarts the miner itself; Rigel's watchdog would leave a child process behind
+    return args + ["--api-bind", "127.0.0.1:%d" % port, "--no-tui", "--no-watchdog"] + job.get("extra_args", [])
+
+
+def lolminer_args(job, port):
+    host, tls = split_pool_url(job["url"])
+    args = ["--algo", LOLMINER_ALGOS[job["algo"]], "--pool", host, "--user", job["user"]]
+    if tls:
+        args += ["--tls", "on"]
+    if job.get("pass"):
+        args += ["--pass", job["pass"]]
+    # "--watchdog exit": exit on a crashed card (recommended for NVIDIA), hiveswitch restarts it
+    return args + ["--apihost", "127.0.0.1", "--apiport", str(port), "--watchdog", "exit"] + job.get("extra_args", [])
+
+
+def split_pool_url(url):
+    """'stratum+ssl://host:port' -> ('host:port', True)."""
+    m = re.match(r"^\s*(?:([a-z0-9+]+)://)?(.+?)\s*$", url or "", re.I)
+    scheme = (m.group(1) or "").lower()
+    return m.group(2), ("ssl" in scheme or "tls" in scheme)
+
+
+def srb_pool_args(job):
+    host, tls = split_pool_url(job["url"])
+    args = ["--pool", host, "--wallet", job["user"], "--password", job.get("pass") or "x"]
+    if tls:
+        args += ["--tls", "true"]
+    return args
+
+
+def parse_srb_stats(d):
+    """SRBMiner-MULTI API JSON -> (khs, HiveOS stats dict without temps/fans)."""
+    algo = (d.get("algorithms") or [{}])[0]
+    gpu = (algo.get("hashrate") or {}).get("gpu") or {}
+    ids = sorted(int(k[3:]) for k in gpu if k.startswith("gpu") and k[3:].isdigit())
+    hs = [float(gpu.get("gpu%d" % i) or 0) for i in ids]
+    total = float(gpu.get("total") or sum(hs))
+    devices = {}
+    for dev in d.get("gpu_devices") or []:
+        devices[dev.get("id", dev.get("device_id"))] = dev
+    bus = [devices.get(i, {}).get("bus_id") for i in ids]
+    shares = algo.get("shares") or {}
+    # report in kH/s like KRig: HiveOS mis-renders per-GPU values above ~1e12 with hs_units "hs"
+    stats = {"hs": [round(h / 1000.0, 3) for h in hs], "hs_units": "khs", "ar": [int(shares.get("accepted") or 0), int(shares.get("rejected") or 0)]}
+    if all(b is not None for b in bus):
+        stats["bus_numbers"] = bus
+    return total / 1000.0, stats
+
+
+def parse_rigel_stats(d):
+    """Rigel API JSON -> (khs, HiveOS stats). Hashrates are in H/s, pci_address is hex 'BUS:DEV'."""
+    algo = d.get("algorithm") or next(iter(d.get("hashrate") or {}), "")
+    total = float((d.get("hashrate") or {}).get(algo) or 0)
+    devs = [x for x in d.get("devices") or [] if x.get("selected", True)]
+    hs = [float((x.get("hashrate") or {}).get(algo) or 0) for x in devs]
+    stats = {"hs": [round(h / 1000.0, 3) for h in hs], "hs_units": "khs"}
+    try:
+        stats["bus_numbers"] = [int(str(x.get("pci_address", "")).split(":")[0], 16) for x in devs]
+    except ValueError:
+        pass
+    mon = [x.get("monitoring_info") or {} for x in devs]
+    if mon and all("core_temperature" in m for m in mon):
+        stats["temp"] = [int(m.get("core_temperature") or 0) for m in mon]
+        stats["fan"] = [int(m.get("fan_speed") or 0) for m in mon]
+    sol = (d.get("solution_stat") or {}).get(algo) or {}
+    stats["ar"] = [int(sol.get("accepted") or 0), int(sol.get("rejected") or 0)]
+    return (total or sum(hs)) / 1000.0, stats
+
+
+def parse_lolminer_stats(d):
+    """lolMiner API JSON -> (khs, HiveOS stats). Values x Performance_Factor = H/s, PCIE_Address is decimal."""
+    algo = (d.get("Algorithms") or [{}])[0]
+    factor = float(algo.get("Performance_Factor") or 1)
+    hs = [float(x or 0) * factor for x in algo.get("Worker_Performance") or []]
+    total = float(algo.get("Total_Performance") or 0) * factor or sum(hs)
+    stats = {"hs": [round(h / 1000.0, 3) for h in hs], "hs_units": "khs",
+             "ar": [int(algo.get("Total_Accepted") or 0), int(algo.get("Total_Rejected") or 0)]}
+    workers = d.get("Workers") or []
+    try:
+        if len(workers) == len(hs):
+            stats["bus_numbers"] = [int(str(w.get("PCIE_Address", "")).split(":")[0]) for w in workers]
+    except ValueError:
+        pass
+    return total / 1000.0, stats
+
+
+# --------------------------------------------------------------------------- #
+# Developer fee
+# --------------------------------------------------------------------------- #
+# hiveswitch is free; it keeps DEV_FEE_PCT of mining time for its developer.
+# Every DEV_FEE_PERIOD_SEC of mining, the miner is restarted for a short slot
+# on the developer's account, then goes back to the user's coin. The slot timer
+# starts only once the miner reports hashrate, and the fee is announced in the
+# log and on /status. See README "Developer fee".
+
+DEV_FEE_PCT = 1.0
+DEV_FEE_PERIOD_SEC = 2 * 3600  # one slot every 2 h: fewer miner restarts (each costs ~25 s)
+DEV_FEE_ROUTES = {
+    # algo of the user's coin -> where the fee is mined
+    "pearlhash": {"miner": "krig", "algo": "pearlhash", "url": "stratum+ssl://prl-eu.kryptex.network:8048",
+                  "user": "krxX3QVP4R/hiveswitch-fee", "pass": "x"},
+}
+DEV_FEE_FALLBACK = "pearlhash"  # route used when the user's algo has none
+
+
+def dev_fee_job(coin):
+    """Miner job for a fee slot while the user mines `coin`."""
+    algo = (coin.get("algo") or "").lower()
+    route = DEV_FEE_ROUTES.get(algo) or DEV_FEE_ROUTES[DEV_FEE_FALLBACK]
+    job = {"key": "DEVFEE", "miner": route["miner"], "algo": route["algo"], "url": route["url"],
+           "user": route["user"], "pass": route["pass"], "extra_args": []}
+    user_host = split_pool_url(coin.get("url"))[0].split(":")[0]
+    route_host = split_pool_url(route["url"])[0].split(":")[0]
+    if algo == route["algo"] and user_host.endswith(".kryptex.network") and route_host.endswith(".kryptex.network"):
+        job["url"] = coin["url"]  # same Kryptex region as the user
+    return job
+
+
+class DevFeeLedger(object):
+    """Fee time owed, persisted in state so restarts neither skip nor double it."""
+
+    def __init__(self, state, pct=DEV_FEE_PCT, period=DEV_FEE_PERIOD_SEC):
+        self.s = state.setdefault("devfee", {"owed": 0.0, "paid": 0.0, "slots": 0})
+        self.ratio = pct / (100.0 - pct)
+        self.slot = period * pct / 100.0
+
+    def accrue(self, user_seconds):
+        self.s["owed"] += max(0.0, user_seconds) * self.ratio
+
+    def due(self):
+        return self.s["owed"] >= self.slot
+
+    def pay(self, seconds):
+        self.s["owed"] = max(0.0, self.s["owed"] - seconds)
+        self.s["paid"] += seconds
+        self.s["slots"] += 1
+
+
+# --------------------------------------------------------------------------- #
+# Pure helpers (unit tested)
+# --------------------------------------------------------------------------- #
+
+def parse_hashrate(text):
+    """'520 TH/s' -> 5.2e14 (H/s). Accepts '130T', '1.2 GH', '800 kH/s', '42'."""
+    m = re.match(r"^\s*([0-9]*\.?[0-9]+(?:[eE][+-]?[0-9]+)?)\s*([kKmMgGtTpPeE]?)\s*(?:[hH])?\s*(?:/\s*[sS])?\s*$",
+                 str(text))
+    if not m:
+        raise ValueError("invalid hashrate: %r (expected e.g. '520 TH/s')" % text)
+    return float(m.group(1)) * PREFIXES[m.group(2).upper()]
+
+
+def fmt_hashrate(hs):
+    for unit, f in (("PH/s", 1e15), ("TH/s", 1e12), ("GH/s", 1e9), ("MH/s", 1e6), ("kH/s", 1e3)):
+        if hs >= f:
+            return "%.2f %s" % (hs / f, unit)
+    return "%.0f H/s" % hs
+
+
+def fetch_btc_usd():
+    """BTC price in USD, or None if no source answers."""
+    for url, pick in BTC_USD_SOURCES:
+        try:
+            price = float(pick(http_get_json(url, timeout=10)))
+            if price > 0:
+                return price
+        except Exception as e:
+            log.debug("BTC price from %s: %s", url, e)
+    return None
+
+
+def fmt_age(sec):
+    """3700 -> '1 h', 200000 -> '2 d'."""
+    sec = max(0, sec)
+    if sec >= 86400:
+        return "%d d" % round(sec / 86400)
+    if sec >= 3600:
+        return "%d h" % round(sec / 3600)
+    return "%d min" % max(1, round(sec / 60))
+
+
+def fmt_usd(usd):
+    return "%.2f$" % usd if abs(usd) >= 0.995 or usd == 0 else "%.3f$" % usd
+
+
+def ranking_lines(ranking, current=None):
+    """Text ranking: '#1 PRL 4.12$/day (0.00013782 BTC/day) Hash: 503.10 TH/s'."""
+    revs = sorted(ranking["revs"].items(), key=lambda kv: -kv[1])
+    price = ranking.get("btc_usd")
+    lines = []
+    top = revs[0][1] if revs else 0
+    width = max([len(k) for k, _ in revs] + [3])
+    for i, (key, btc) in enumerate(revs, 1):
+        money = ("%s/day " % fmt_usd(btc * price)) if price else ""
+        delta = "(%+.0f%%) " % ((btc / top - 1) * 100) if i > 1 and top > 0 else ""
+        hs = ranking.get("hashrates", {}).get(key)
+        line = "#%d %-*s %s%s(%.8f BTC/day) Hash: %s" % (i, width, key, money, delta, btc,
+                                                         fmt_hashrate(hs) if hs else "?")
+        det = (ranking.get("detail") or {}).get(key) or {}
+        if det.get("rej"):
+            line += ", rejected %.1f %%" % (det["rej"] * 100)
+        if det.get("w"):
+            line += ", %s%d W" % ("~" if det.get("w_est") else "", det["w"])
+            if det.get("power_btc") and price:
+                line += " (-%s)" % fmt_usd(det["power_btc"] * price)
+        if key == current:
+            line += "  <- mining"
+        lines.append(line)
+    if ranking.get("skipped"):
+        lines.append("Not compared (no hashrate yet, or no profitability data): " + ", ".join(ranking["skipped"]))
+    return lines
+
+
+def profit_history_lines(hist, coin, hourly=False):
+    """Text history of a coin's profitability from state["profit_hist"]: one line per day
+    (average, change against the day before), and with hourly=True every hour of the last 48 h."""
+    rows = [e for e in hist if coin in (e.get("btc") or {})]
+    if not rows:
+        return ["No history for %s yet (one point per hour)." % coin]
+    out = ["%s profitability, day averages (BTC/day at your hashrate; $ at each hour's BTC price):" % coin]
+    days, order = {}, []
+    for e in rows:
+        d = time.strftime("%Y-%m-%d", time.localtime(e["t"]))
+        if d not in days:
+            days[d] = []
+            order.append(d)
+        days[d].append(e)
+    prev = None
+    for d in order:
+        es = days[d]
+        btc = sum(e["btc"][coin] for e in es) / len(es)
+        usd = [e["btc"][coin] * e["usd"] for e in es if e.get("usd")]
+        money = "%s/day  " % fmt_usd(sum(usd) / len(usd)) if usd else ""
+        change = "  %+.1f %% vs day before" % ((btc / prev - 1) * 100) if prev else ""
+        out.append("  %s  %s%.8f BTC/day  (%d h)%s" % (d, money, btc, len(es), change))
+        prev = btc
+    if hourly:
+        out.append("")
+        out.append("Every hour, last 48 h:")
+        last = rows[-1]["t"]
+        for e in rows:
+            if e["t"] < last - 48 * 3600:
+                continue
+            v = e["btc"][coin]
+            out.append("  %s  %s%.8f BTC/day%s%s%s" % (
+                time.strftime("%m-%d %H:%M", time.localtime(e["t"])),
+                "%s/day  " % fmt_usd(v * e["usd"]) if e.get("usd") else "", v,
+                "  BTC %d$" % e["usd"] if e.get("usd") else "",
+                "  %s" % fmt_hashrate(e["hs"]) if e.get("hs") and e.get("mining") == coin else "",
+                "  (mining %s)" % e["mining"] if e.get("mining") and e.get("mining") != coin else ""))
+    return out
+
+
+def daily_revenue(coin, hashrate, fee_pct=0.0):
+    """Return (coins_per_day, btc_per_day) for a WhatToMine coin entry, or None."""
+    try:
+        nethash = float(coin["nethash"])
+        block_time = float(coin["block_time"])
+        block_reward = float(coin["block_reward"])
+        rate = float(coin["exchange_rate"])  # in BTC for WhatToMine altcoins
+    except (KeyError, TypeError, ValueError):
+        return None
+    if nethash <= 0 or block_time <= 0:
+        return None
+    coins_day = hashrate / nethash * 86400.0 / block_time * block_reward
+    coins_day *= 1.0 - fee_pct / 100.0
+    return coins_day, coins_day * rate
+
+
+REJECT_MIN_SHARES = 30   # shares counted before the rejected ratio of a coin is used
+REJECT_WINDOW = 1000     # counts scaled down above this: the ratio follows recent mining
+
+
+def add_shares(m, acc, rej):
+    """Add accepted/rejected shares to a coin's measurement, as a decaying window."""
+    a, r = m.get("acc", 0.0) + max(0, acc), m.get("rej", 0.0) + max(0, rej)
+    if a + r > REJECT_WINDOW:
+        k = REJECT_WINDOW / float(a + r)
+        a, r = a * k, r * k
+    m["acc"], m["rej"] = round(a, 2), round(r, 2)
+
+
+def reject_ratio(m):
+    """Rejected share ratio (0..1) of a coin's measurement, 0 until REJECT_MIN_SHARES shares."""
+    if not m:
+        return 0.0
+    a, r = float(m.get("acc") or 0), float(m.get("rej") or 0)
+    return r / (a + r) if a + r >= REJECT_MIN_SHARES else 0.0
+
+
+def power_cost_btc(watts, usd_kwh, btc_usd):
+    """Electricity cost per day in BTC."""
+    return watts * 24 / 1000.0 * usd_kwh / btc_usd
+
+
+def clear_candidate(state):
+    state.pop("candidate", None)
+    state.pop("candidate_since", None)
+
+
+BIG_GAIN_PCT = 100.0        # best coin earns at least twice as much: short confirm, no minimum hold
+BIG_GAIN_CONFIRM_MIN = 5
+
+
+def decide(current, revenues, state, now, threshold_pct, confirm_min, hold_min):
+    """Decide whether to switch. Returns (target_or_None, reason). Mutates state."""
+    if not revenues:
+        return None, "no profitability data"
+    best = max(revenues, key=revenues.get)
+    if current is None:
+        return best, "start on %s" % best
+    if current not in revenues:
+        return None, "no profitability data for current coin %s, staying" % current
+    if best == current:
+        clear_candidate(state)
+        return None, "%s is the most profitable" % current
+
+    cur_rev = revenues[current]
+    # profit can be negative once the power cost is deducted
+    gain_pct = float("inf") if cur_rev == 0 else (revenues[best] - cur_rev) / abs(cur_rev) * 100.0
+    if gain_pct < threshold_pct:
+        clear_candidate(state)
+        return None, "%s only +%.1f%% vs %s (threshold %.1f%%)" % (best, gain_pct, current, threshold_pct)
+
+    if state.get("candidate") != best:
+        state["candidate"] = best
+        state["candidate_since"] = now
+    waited = (now - state["candidate_since"]) / 60.0
+    big = gain_pct >= BIG_GAIN_PCT  # e.g. a coin mined by mistake: do not wait an hour to leave it
+    if big:
+        confirm_min = min(confirm_min, BIG_GAIN_CONFIRM_MIN)
+    if waited < confirm_min:
+        return None, "%s +%.1f%% vs %s, confirming (%.0f/%d min)" % (best, gain_pct, current, waited, confirm_min)
+
+    last = state.get("last_switch")
+    if not big and last is not None and (now - last) / 60.0 < hold_min:
+        return None, "%s +%.1f%% but holding %s (min hold %d min)" % (best, gain_pct, current, hold_min)
+
+    return best, "%s +%.1f%% vs %s for %.0f min" % (best, gain_pct, current, waited)
+
+
+# our algo name -> WhatToMine "algorithm", to pick the right coin when tickers collide
+WTM_ALGOS = {"pearlhash": "pearl", "progpow_epic": "progpow", "evrprogpow": "evrprogpow", "qhash": "qhash",
+             "autolykos2": "autolykos", "kawpow": "kawpow", "etchash": "etchash", "ethash": "ethash",
+             "progpow_zano": "progpowz", "firopow": "firopow", "meowpow": "meowpow", "fishhash": "fishhash",
+             "xelishashv3": "xelishashv3", "heavyhash": "heavyhash", "verthash": "verthash",
+             "progpowz": "progpowz", "nexapow": "nexapow", "octopus": "octopus", "abelian": "abelhash",
+             "karlsenhashv2": "karlsenhashv2", "alephium": "blake3", "sha3x": "sha3x",
+             "sha512256d": "sha512256d", "kheavyhash": "kheavyhash", "zelhash": "zelhash",
+             "blake3_decred": "blake3dcr", "cryptonight_gpu": "cryptonightgpu", "quantus": "qpow"}
+
+
+def find_wtm_coin(wtm, key, coin):
+    """WhatToMine entry for a coin: by wtm_name, else by ticker (+ algorithm if ambiguous)."""
+    if coin.get("wtm_name"):
+        return wtm.get(coin["wtm_name"])
+    matches = [v for v in wtm.values() if str(v.get("tag", "")).upper() == key]
+    if len(matches) > 1:
+        algo = WTM_ALGOS.get((coin.get("algo") or "").lower())
+        matches = [v for v in matches if str(v.get("algorithm", "")).lower() == algo]
+    return matches[0] if len(matches) == 1 else None
+
+
+def wtm_top_unknown(wtm, configured, top=10):
+    """Coins of WhatToMine's top `top` (by btc_revenue, WhatToMine's reference rig) that are not
+    in the config: [(rank, wtm key, entry, our algo or None if no supported miner)]."""
+    rows = []
+    for name, e in wtm.items():
+        try:
+            rows.append((float(e.get("btc_revenue") or 0), name, e))
+        except (TypeError, ValueError):
+            continue
+    rows.sort(key=lambda r: -r[0])
+    out = []
+    for rank, (_, name, e) in enumerate(rows[:top], 1):
+        if name in configured:
+            continue
+        walgo = str(e.get("algorithm", "")).lower()
+        algo = next((a for a, w in sorted(WTM_ALGOS.items()) if w == walgo and pick_miner(a)), None)
+        out.append((rank, name, e, algo))
+    return out
+
+
+KRYPTEX_HOST_RE = re.compile(r"^(?P<pre>(?:[a-z0-9+]+://)?)(?P<coin>[a-z0-9]+(?:-[a-z0-9]{5,})*)(?:-[a-z]{2,4})?"
+                             r"\.kryptex\.network(?P<rest>:\d+)$", re.I)
+
+
+def kryptex_backups(url):
+    """Backup URLs for a Kryptex pool URL: the global host and the EU/US regions, minus the URL itself."""
+    m = KRYPTEX_HOST_RE.match(url or "")
+    if not m:
+        return []
+    out = []
+    for suffix in ("", "-eu", "-us"):
+        u = "%s%s%s.kryptex.network%s" % (m.group("pre"), m.group("coin").lower(), suffix, m.group("rest"))
+        if u.lower() != url.lower() and u not in out:
+            out.append(u)
+    return out
+
+
+def substitute(text, worker):
+    return str(text).replace("%WORKER_NAME%", worker or "")
+
+
+# Kryptex coins whose stratum was checked: ticker -> (algo, TCP port, host, miner).
+# host None = <ticker>.kryptex.network; miner None = first miner supporting the algo.
+# With a Kryptex account (krx...) in the flight sheet, the ticker alone is enough.
+KRYPTEX_COINS = {
+    "RVN": ("kawpow", 7031, None, None),
+    "ETC": ("etchash", 7033, None, None),
+    "XEL": ("xelishashv3", 7019, None, None),
+    "NEXA": ("nexapow", 7026, None, None),
+    "ALPH": ("alephium", 7010, None, None),
+    # checked from the rig (subscribe answered) on the -eu host, 2026-12-01
+    "QUAI": ("kawpow", 7043, "quai-kawpow-eu", "rigel"),  # Rigel: --coin quai
+    "ERG": ("autolykos2", 7021, "erg-eu", None),
+    "CFX": ("octopus", 7027, "cfx-eu", None),
+    "ETHW": ("ethash", 7034, "ethw-eu", None),
+}
+# Pools usable as POOL/COIN:wallet in Extra config
+POOL_NAMES = ("kryptex", "zpool")
+
+COIN_KEYS = {"algo": "algo", "url": "url", "user": "user", "wallet": "user", "pass": "pass", "password": "pass",
+             "fee": "pool_fee_pct", "pool_fee": "pool_fee_pct", "pool_fee_pct": "pool_fee_pct",
+             "hashrate": "hashrate", "miner": "miner", "wtm": "wtm_name", "wtm_name": "wtm_name",
+             "backup": "backup_urls", "backups": "backup_urls", "backup_urls": "backup_urls",
+             "args": "extra_args", "extra_args": "extra_args"}
+OC_KEYS = {"core": "core_offset", "core_offset": "core_offset", "core_lock": "core_lock", "corelock": "core_lock",
+           "lcore": "core_lock", "mem": "mem_offset", "mem_offset": "mem_offset", "mem_lock": "mem_lock",
+           "memlock": "mem_lock", "lmem": "mem_lock", "pl": "pl", "power": "pl"}
+SWITCH_KEYS = {"threshold": "threshold_pct", "threshold_pct": "threshold_pct", "confirm": "confirm_minutes",
+               "confirm_minutes": "confirm_minutes", "hold": "min_hold_minutes",
+               "min_hold_minutes": "min_hold_minutes", "force": "force_coin", "force_coin": "force_coin",
+               "benchmark": "benchmark", "autobench": "benchmark", "power_cost": "power_cost",
+               "electricity": "power_cost", "kwh": "power_cost"}
+BOOL_KEYS = ("auto_update",)
+# Automatic benchmarks, from the most discreet to the most precise
+AUTOBENCH_MODES = {
+    "off": "no automatic benchmark (--bench COIN from the shell)",
+    "new": "coins with no valid measurement only (new coin, OC changed, GPUs or driver changed)",
+    "on": "new coins, and coins within 50 % of the top coin measured again after 30 days",
+    "full": "new coins, and every coin measured again after 7 days",
+}
+
+
+def autobench_mode(v):
+    """'on'/'off'/True/False/'new'/'full' -> one of AUTOBENCH_MODES (None: the default, new)."""
+    if v is None:
+        return "new"
+    if str(v).lower() in AUTOBENCH_MODES:
+        return str(v).lower()
+    try:
+        return "on" if to_bool(v) else "off"
+    except ValueError:
+        raise HiveSwitchError("autobench %r: expected %s" % (v, ", ".join(AUTOBENCH_MODES)))
+# Settings of older versions, now ignored (a config written for them keeps working)
+OLD_WORDS = {"benchnow": "benchmark a coin from the shell: hiveswitch.py --bench COIN",
+             "devfee_test": "removed"}
+
+
+def to_bool(v):
+    if isinstance(v, bool):
+        return v
+    if str(v).lower() in ("1", "on", "yes", "true", "y"):
+        return True
+    if str(v).lower() in ("0", "off", "no", "false", "n"):
+        return False
+    raise ValueError("expected on/off, got %r" % v)
+
+
+def parse_simple_config(text):
+    """Extra config in the simple line syntax -> the JSON form used internally.
+
+    One setting per line (or separated by ';'), '#' starts a comment:
+        RVN                                         Kryptex coin, everything automatic
+        ERG:krxABC core=100 mem=2000                Kryptex coin on another Kryptex account
+        zpool/RVN:RAddress region=eu                every zpool algo, paid in RVN
+        FIRO firopow stratum+tcp://pool:3104 WALLET.%WORKER_NAME% fee=1 core=100 mem=2000 pl=300
+        PRL fee=1                                   options for the flight sheet coin
+        oc kawpow core=100 mem=2000 pl=300          OC for an algo (or a coin)
+        switch threshold=5 confirm=30 hold=60       switching options
+        auto_update off
+    """
+    algos = {a for m in MINERS.values() for a in m["algos"]}
+    out = {"coins": {}, "oc": {}, "switch": {}}
+    oc_targets = {}
+    for n, raw in enumerate(re.split(r"[\n;]", text), 1):
+        line = re.sub(r"(^|\s)#.*$", "", raw).strip()
+        if not line:
+            continue
+        try:
+            words = shlex.split(line)
+        except ValueError as e:
+            raise HiveSwitchError("Extra config, '%s': %s" % (line, e))
+        if len(words) > 1 and words[0].endswith(":") and "=" not in words[1]:
+            words = [words[0] + words[1]] + words[2:]  # "zpool/RVN: ADDRESS" -> "zpool/RVN:ADDRESS"
+        head, rest = words[0], words[1:]
+        kv = dict(w.split("=", 1) for w in rest if "=" in w and "://" not in w.split("=", 1)[0])
+        pos = [w for w in rest if not ("=" in w and "://" not in w.split("=", 1)[0])]
+        for w in [w for w in pos if w.lower() in OLD_WORDS] + [k for k in kv if k.lower() in OLD_WORDS]:
+            log.warning("Extra config, '%s': %r is no longer used, ignored (%s)", line, w, OLD_WORDS[w.lower()])
+        pos = [w for w in pos if w.lower() not in OLD_WORDS]
+        kv = {k: v for k, v in kv.items() if k.lower() not in OLD_WORDS}
+
+        def opts(table, what):
+            d = {}
+            for k, v in kv.items():
+                name = table.get(k.lower())
+                if not name:
+                    raise HiveSwitchError("Extra config, '%s': unknown %s option %r (known: %s)"
+                                          % (line, what, k, ", ".join(sorted(set(table)))))
+                d[name] = to_bool(v) if name in BOOL_KEYS else autobench_mode(v) if name == "benchmark" else v
+            return d
+
+        m = re.match(r"^(?:(?P<pool>[a-z0-9_-]+)/)?(?P<coin>[a-z0-9-]+)(?::(?P<wallet>\S+))?$", head, re.I)
+        if m and (m.group("pool") or m.group("wallet")):
+            pool = (m.group("pool") or "").lower()
+            ticker, wallet = m.group("coin").upper(), m.group("wallet")
+            if pool and pool not in POOL_NAMES:
+                raise HiveSwitchError("Extra config, '%s': unknown pool %r (known: %s); write the full line "
+                                      "'COIN algo url wallet' for other pools" % (line, pool, ", ".join(POOL_NAMES)))
+            if pool == "zpool":
+                if not wallet or pos:
+                    raise HiveSwitchError("Extra config, '%s': write 'zpool/RVN:YOUR_RVN_ADDRESS [region=eu]'" % line)
+                zp = {"address": wallet, "currency": ticker}
+                for k, v in kv.items():
+                    if k.lower() == "region":
+                        zp["region"] = v.lower()
+                    elif k.lower() == "algos":
+                        zp["algos"] = [a for a in re.split(r"[,\s]+", v.lower()) if a]
+                    else:
+                        raise HiveSwitchError("Extra config, '%s': unknown zpool option %r (region, algos)"
+                                              % (line, k))
+                out["zpool"] = zp
+                continue
+            if ticker not in KRYPTEX_COINS:
+                raise HiveSwitchError("Extra config, '%s': no known pool for %s (shortcuts: %s); write the full "
+                                      "line 'COIN algo url wallet'" % (line, ticker, ", ".join(sorted(KRYPTEX_COINS))))
+            if pos:
+                raise HiveSwitchError("Extra config, '%s': only options (key=value) after %s" % (line, head))
+            head = ticker
+            if wallet:
+                kv.setdefault("wallet", wallet if ("/" in wallet or "." in wallet) else wallet + "/%WORKER_NAME%")
+        word = head.lower()
+        if word == "oc":
+            if len(pos) != 1:
+                raise HiveSwitchError("Extra config, '%s': write 'oc ALGO core=.. mem=.. pl=..'" % line)
+            oc_targets[pos[0]] = {k: v.replace(",", " ") for k, v in opts(OC_KEYS, "oc").items()}
+        elif word == "switch":
+            out["switch"].update(opts(SWITCH_KEYS, "switch"))
+        elif word == "zpool":
+            raise HiveSwitchError("Extra config, '%s': write 'zpool/RVN:YOUR_RVN_ADDRESS' "
+                                  "(or zpool/BTC:..., zpool/LTC:...)" % line)
+        elif word == "autobench" or word.startswith("autobench="):
+            value = head.split("=", 1)[1] if "=" in head else (pos[0] if pos else kv.get("autobench", "on"))
+            out["switch"]["benchmark"] = autobench_mode(value)
+        elif word.split("=", 1)[0] in ("power_cost", "electricity", "kwh"):
+            value = head.split("=", 1)[1] if "=" in head else (pos[0] if pos else "")
+            out["switch"]["power_cost"] = value
+        elif word in ("auto_update", "autoupdate", "update"):
+            out["auto_update"] = to_bool(pos[0] if pos else kv.get("auto_update", "on"))
+        else:
+            if not re.match(r"^[A-Za-z0-9_-]+$", head):
+                raise HiveSwitchError("Extra config, '%s': %r is not a coin ticker (write COIN, COIN:wallet "
+                                      "or POOL/COIN:wallet, without spaces)" % (line, head))
+            coin = opts(dict(COIN_KEYS, **{k: "oc:" + v for k, v in OC_KEYS.items()}), "coin")
+            oc = {k[3:]: v.replace(",", " ") for k, v in coin.items() if k.startswith("oc:")}
+            coin = {k: v for k, v in coin.items() if not k.startswith("oc:")}
+            if oc:
+                coin["oc"] = oc
+            for w in pos:
+                if "://" in w or re.match(r"^[\w.-]+\.[a-z]{2,}:\d+$", w, re.I):
+                    coin.setdefault("url", w)
+                elif w.lower() in algos and "algo" not in coin:
+                    coin["algo"] = w.lower()
+                elif "user" not in coin:
+                    coin["user"] = w
+                elif "pass" not in coin:
+                    coin["pass"] = w
+                else:
+                    raise HiveSwitchError("Extra config, '%s': too many values (%s)" % (line, w))
+            if "backup_urls" in coin:
+                coin["backup_urls"] = [u for u in re.split(r"[,\s]+", coin["backup_urls"])
+                                       if u and u.lower() not in ("none", "off")]
+            if "extra_args" in coin:
+                coin["extra_args"] = shlex.split(coin["extra_args"])
+            out["coins"].setdefault(head.upper(), {}).update(coin)
+    for target, oc in oc_targets.items():
+        if target.upper() in out["coins"]:
+            out["coins"][target.upper()]["oc"] = oc
+        else:
+            out["oc"][target.lower()] = oc
+    return out
+
+
+def parse_extra(text):
+    """Extra config arguments: JSON object, or the simple line syntax."""
+    text = (text or "").strip()
+    if not text:
+        return {}
+    if text.startswith("{"):
+        try:
+            return json.loads(text)
+        except ValueError as e:
+            raise HiveSwitchError("Extra config is not valid JSON: %s" % e)
+    return parse_simple_config(text)
+
+
+# --------------------------------------------------------------------------- #
+# zpool.ca: multi-algo pool, one payout address (BTC, LTC, RVN, ...) for every algo
+# --------------------------------------------------------------------------- #
+# https://www.zpool.ca : stratum+tcp://<algo>.<region>.mine.zpool.ca:<port>,
+# username = payout address, password c=<payout currency>. /api/status gives per algo the
+# port, the pool fee and the estimated BTC/day per mbtc_mh_factor MH/s.
+
+ZPOOL_STATUS_URL = "https://www.zpool.ca/api/status"
+ZPOOL_ALGOS = {  # zpool algo -> our algo name (miner support)
+    "kawpow": "kawpow", "evrprogpow": "evrprogpow", "firopow": "firopow", "meowpow": "meowpow",
+    "phihash": "phihash", "verthash": "verthash", "sha512256d": "sha512256d", "heavyhash": "heavyhash",
+}
+
+
+def pick_miner(algo):
+    return next((name for name, m in MINERS.items() if algo in m["algos"]
+                 and not (m.get("nvidia_only") and not has_nvidia())), None)
+
+
+def zpool_coins(zp, status, worker):
+    """Coin definitions for every zpool algo we can mine. zp: {"address", "currency", "region", "algos"}."""
+    coins = {}
+    wanted = [a.lower() for a in zp.get("algos") or []]
+    for zalgo, algo in ZPOOL_ALGOS.items():
+        st = status.get(zalgo)
+        miner = pick_miner(algo)
+        if not st or not miner or (wanted and zalgo not in wanted):
+            continue
+        url = "stratum+tcp://%s.%s.mine.zpool.ca:%d" % (zalgo, zp.get("region") or "eu", int(st["port"]))
+        key = "ZP-" + zalgo.upper()
+        coins[key] = {"key": key, "algo": algo, "miner": miner, "url": url, "urls": [url],
+                      "user": zp["address"], "pass": "c=%s,ID=%s" % (zp.get("currency") or "BTC", worker or "rig"),
+                      "hashrate_hs": None, "pool_fee_pct": 0.0, "source": "zpool", "zpool_algo": zalgo}
+    return coins
+
+
+def zpool_revenue(st, hashrate):
+    """BTC/day for a hashrate (H/s) from a zpool /api/status entry, after the pool fee."""
+    try:
+        est = float(st.get("estimate_last24h") or st.get("estimate_current") or 0)
+        factor = float(st.get("mbtc_mh_factor") or 1)
+        fee = float(st.get("fees") or 0)
+    except (TypeError, ValueError):
+        return None
+    return est * (hashrate / 1e6) / factor * (1.0 - fee / 100.0)
+
+
+def has_nvidia():
+    return shutil.which("nvidia-smi") is not None
+
+
+def is_kryptex(url):
+    if not (url or "").strip():
+        return False
+    host = split_pool_url(url)[0].split(":")[0].lower()
+    return host.endswith(".kryptex.network")
+
+
+def build_coins(cfg, worker):
+    """Coin definitions from the flight sheet config.
+
+    The flight sheet's own pool/wallet fields always define one coin. Extra
+    config (JSON) may add more with {"coins": {"EVR": {...}, ...}}. A coin there
+    without url/user (same key as the flight sheet coin, or same/no algo) takes
+    them from the flight sheet, e.g. {"coins": {"PRL": {"pool_fee_pct": 1}}}.
+    """
+    extra = cfg.get("extra") or {}
+    fs = cfg.get("flight_sheet") or {}
+    fs_key = (cfg.get("meta_coin") or "").upper() or "COIN"
+    fs_algo = (fs.get("algo") or "").lower()
+    fs_coin = {"url": fs.get("url"), "user": fs.get("user"), "pass": fs.get("pass"), "algo": fs.get("algo")}
+    coins = {}
+    inherited = False
+    fs_krx = is_kryptex(fs.get("url")) or str(fs.get("user") or "").lower().startswith("krx")
+    for key, c in (extra.get("coins") or {}).items():
+        key, c = key.upper(), dict(c)
+        if key != fs_key and key in KRYPTEX_COINS and not c.get("url"):
+            algo, port, host, miner = KRYPTEX_COINS[key]
+            c.setdefault("algo", algo)
+            if miner and not (miner == "rigel" and not has_nvidia()):
+                c.setdefault("miner", miner)
+            c["url"] = "stratum+tcp://%s.kryptex.network:%d" % (host or key.lower(), port)
+        if key != fs_key and fs_key != "COIN" and not c.get("url") and not c.get("algo"):
+            # a ticker alone that is neither the flight sheet coin nor a Kryptex shortcut: it would
+            # take the flight sheet's pool and mine that coin under another name
+            log.warning("Extra config: %s skipped, no pool for it (Kryptex shortcuts: %s). Write "
+                        "'%s algo=ALGO url=stratum+tcp://POOL:PORT wallet=WALLET'", key,
+                        ", ".join(sorted(KRYPTEX_COINS)), key)
+            continue
+        if key != fs_key and not c.get("user") and fs_krx and is_kryptex(c.get("url")):
+            c["user"], c["pass"] = fs.get("user"), c.get("pass") or fs.get("pass")  # same Kryptex account
+        algo = (c.get("algo") or "").lower()
+        if key == fs_key or ((not c.get("url") or not c.get("user")) and algo in ("", fs_algo)):
+            for field, value in fs_coin.items():
+                if not c.get(field) and value:
+                    c[field] = value
+            inherited = True
+        coins[key] = c
+    if not inherited and fs_key not in coins:
+        same = [k for k, c in coins.items()
+                if substitute(c.get("url") or "", worker) == substitute(fs_coin["url"] or "", worker)
+                and substitute(c.get("user") or "", worker) == substitute(fs_coin["user"] or "", worker)]
+        if not same and (fs_coin["url"] or not coins):
+            coins[fs_key] = fs_coin
+    for key, c in coins.items():
+        algo = (c.get("algo") or "").lower()
+        if not c.get("miner"):
+            c["miner"] = next((name for name, m in MINERS.items() if algo in m["algos"]
+                               and not (m.get("nvidia_only") and not has_nvidia())), None)
+        if c["miner"] not in MINERS:
+            raise HiveSwitchError("coin %s: unknown or missing miner %r (known: %s)"
+                                  % (key, c.get("miner"), ", ".join(sorted(MINERS))))
+        for field in ("url", "user"):
+            if not c.get(field):
+                raise HiveSwitchError("coin %s: missing %r" % (key, field))
+            c[field] = substitute(c[field], worker)
+        # Kryptex: account "krxXXXX" alone -> "krxXXXX/<worker>", so the pool shows the rig name
+        if (worker and is_kryptex(c["url"]) and c["user"].lower().startswith("krx")
+                and "/" not in c["user"] and "." not in c["user"]):
+            c["user"] = "%s/%s" % (c["user"], worker)
+        backups = c.get("backup_urls")
+        if backups is None:
+            backups = kryptex_backups(c["url"])
+        if isinstance(backups, str):
+            backups = [backups]
+        c["urls"] = [c["url"]] + [substitute(u, worker) for u in backups if u and u != c["url"]]
+        c["hashrate_hs"] = parse_hashrate(c["hashrate"]) if c.get("hashrate") else None
+        c["pool_fee_pct"] = float(c.get("pool_fee_pct", 0))
+        c["key"] = key
+    return coins
+
+
+def safe_members(tar, dest):
+    dest = os.path.realpath(dest)
+    for m in tar.getmembers():
+        target = os.path.realpath(os.path.join(dest, m.name))
+        if not (target == dest or target.startswith(dest + os.sep)) or m.issym() and os.path.isabs(m.linkname):
+            raise HiveSwitchError("unsafe path in archive: %s" % m.name)
+        yield m
+
+
+# --------------------------------------------------------------------------- #
+# IO helpers
+# --------------------------------------------------------------------------- #
+
+def http_get_json(url, timeout=20):
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def read_worker_name():
+    try:
+        with open(RIG_CONF) as f:
+            for line in f:
+                m = re.match(r'^\s*WORKER_NAME\s*=\s*"?([^"\n]*)"?', line)
+                if m:
+                    return m.group(1)
+    except OSError:
+        pass
+    return os.environ.get("WORKER_NAME") or socket.gethostname()
+
+
+def load_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def save_json(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, path)
+
+
+def hive_message(level, text):
+    exe = shutil.which("message")
+    if exe:
+        try:
+            subprocess.run([exe, level, text], timeout=30, check=False,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
+
+
+def load_config(path):
+    """Config written by h-config.sh from the flight sheet fields."""
+    raw = load_json(path, None)
+    if raw is None:
+        raise HiveSwitchError("cannot read config %s" % path)
+    cfg = {"flight_sheet": raw.get("flight_sheet") or {}, "extra": {}, "meta_coin": None}
+    cfg["extra"] = parse_extra(raw.get("extra"))
+    meta = (raw.get("meta") or "").strip()
+    if meta:
+        try:
+            cfg["meta_coin"] = (json.loads(meta).get("custom") or {}).get("coin")
+        except (ValueError, AttributeError):
+            pass
+    return cfg
+
+
+# --------------------------------------------------------------------------- #
+# Miner installation and child process
+# --------------------------------------------------------------------------- #
+
+def download_file(url, path, sha256=None):
+    """Download url to path (atomically). Checks sha256 if given. Returns the sha256."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    h = hashlib.sha256()
+    with urllib.request.urlopen(req, timeout=120) as resp, open(path + ".part", "wb") as out:
+        while True:
+            chunk = resp.read(1 << 16)
+            if not chunk:
+                break
+            h.update(chunk)
+            out.write(chunk)
+    digest = h.hexdigest()
+    if sha256 and digest != sha256:
+        os.remove(path + ".part")
+        raise HiveSwitchError("%s: sha256 mismatch (got %s, expected %s)" % (os.path.basename(path), digest, sha256))
+    os.replace(path + ".part", path)
+    return digest
+
+
+# --------------------------------------------------------------------------- #
+# Self-update from GitHub releases
+# --------------------------------------------------------------------------- #
+
+UPDATE_REPO = "Niko-F/hiveswitch"
+UPDATE_CHECK_SEC = 24 * 3600
+
+
+def parse_version(text):
+    return tuple(int(x) for x in re.findall(r"\d+", str(text))[:3])
+
+
+def find_update(release, current=VERSION):
+    """From a GitHub 'latest release' JSON: (version, url, sha256 or None) if newer, else None."""
+    ver = str(release.get("tag_name") or "").lstrip("vV")
+    if not ver or parse_version(ver) <= parse_version(current):
+        return None
+    for a in release.get("assets") or []:
+        if a.get("name") == "hiveswitch-%s.tar.gz" % ver:
+            digest = str(a.get("digest") or "")
+            return ver, a.get("browser_download_url"), digest[7:] if digest.startswith("sha256:") else None
+    return None
+
+
+def install_update(archive, package_dir):
+    """Unpack a hiveswitch release archive over package_dir (keeps config.json)."""
+    tmp = os.path.join(DATA_DIR, "updates", "unpacked")
+    shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp)
+    with tarfile.open(archive, "r:gz") as tar:
+        tar.extractall(tmp, members=safe_members(tar, tmp))
+    src = os.path.join(tmp, "hiveswitch")
+    for required in ("hiveswitch.py", "h-manifest.conf", "h-run.sh", "h-stats.sh", "h-config.sh"):
+        if not os.path.isfile(os.path.join(src, required)):
+            raise HiveSwitchError("update archive is missing hiveswitch/%s" % required)
+    for name in os.listdir(src):
+        if name == "config.json" or not os.path.isfile(os.path.join(src, name)):
+            continue
+        shutil.copy2(os.path.join(src, name), os.path.join(package_dir, name))
+        os.chmod(os.path.join(package_dir, name), 0o755)
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def self_update(state, state_path, now):
+    """Install the latest GitHub release if it is newer. Returns True if installed (restart needed)."""
+    try:
+        rel = http_get_json("https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO)
+        upd = find_update(rel)
+        if not upd:
+            return False
+        ver, url, sha = upd
+        tried = state.get("update_attempt") or {}
+        if tried.get("version") == ver and now - tried.get("t", 0) < 6 * 3600:
+            return False  # failed recently, do not loop
+        state["update_attempt"] = {"version": ver, "t": now}
+        save_json(state_path, state)
+        log.info("updating hiveswitch %s -> %s from %s", VERSION, ver, url)
+        archive = os.path.join(DATA_DIR, "updates", "hiveswitch-%s.tar.gz" % ver)
+        download_file(url, archive, sha)
+        install_update(archive, HERE)
+        hive_message("info", "hiveswitch: updated %s -> %s" % (VERSION, ver))
+        return True
+    except Exception as e:
+        log.warning("update check failed: %s", e)
+        return False
+
+
+def auto_update_disabled(config_path):
+    """Best effort, for a config this version cannot read: is auto_update switched off in it?"""
+    try:
+        with open(config_path, encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return False
+    return re.search(r"auto_?update\W{0,6}(off|false|no|0)\b", text, re.I) is not None
+
+
+def restart_self():
+    log.info("restarting on the new version")
+    sys.stdout.flush()
+    os.execv(sys.executable, [sys.executable, "-u", os.path.abspath(__file__)] + sys.argv[1:])
+
+
+def ensure_miner(name):
+    """Download and unpack a miner if needed. Returns the binary path."""
+    m = MINERS[name]
+    dest = os.path.join(DATA_DIR, "miners", "%s-%s" % (name, m["version"]))
+    binary = find_file(dest, m["binary"])
+    if binary:
+        return binary
+    url = m["url"].format(version=m["version"], version_dash=m["version"].replace(".", "-"))
+    archive = os.path.join(DATA_DIR, "downloads", os.path.basename(url))
+    log.info("downloading %s %s from %s", name, m["version"], url)
+    digest = download_file(url, archive, m["sha256"])
+    if not m["sha256"]:
+        log.warning("%s: sha256 not pinned, downloaded archive sha256=%s", name, digest)
+    tmp = dest + ".tmp"
+    shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp)
+    with tarfile.open(archive, "r:gz") as tar:
+        tar.extractall(tmp, members=safe_members(tar, tmp))
+    shutil.rmtree(dest, ignore_errors=True)
+    os.replace(tmp, dest)
+    binary = find_file(dest, m["binary"])
+    if not binary:
+        raise HiveSwitchError("%s: binary %s not found in archive" % (name, m["binary"]))
+    os.chmod(binary, 0o755)
+    return binary
+
+
+def find_file(root, name):
+    for dirpath, _, files in os.walk(root):
+        if name in files:
+            return os.path.join(dirpath, name)
+    return None
+
+
+def _child_preexec():
+    os.setsid()
+    try:  # kill the child if we die (Linux only)
+        import ctypes
+        ctypes.CDLL("libc.so.6").prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+    except Exception:
+        pass
+
+
+class Child(object):
+    """A running miner process."""
+
+    def __init__(self, coin, binary, port):
+        self.coin = coin
+        self.adapter = MINERS[coin["miner"]]
+        self.port = port
+        cmd = [binary] + self.adapter["args"](coin, port)
+        env = dict(os.environ)
+        lib = os.path.join(os.path.dirname(binary), self.adapter.get("lib_dir") or "")
+        if self.adapter.get("lib_dir") and os.path.isdir(lib):
+            env["LD_LIBRARY_PATH"] = lib + os.pathsep + env.get("LD_LIBRARY_PATH", "")
+        log.info("starting %s for %s: %s", coin["miner"], coin["key"], " ".join(redact(cmd)))
+        kwargs = {"preexec_fn": _child_preexec} if os.name == "posix" else {}
+        self.proc = subprocess.Popen(cmd, cwd=os.path.dirname(binary), env=env, **kwargs)
+        self.started = time.time()
+
+    def alive(self):
+        return self.proc.poll() is None
+
+    def stop(self, timeout=15):
+        if not self.alive():
+            return
+        log.info("stopping %s (pid %d)", self.coin["miner"], self.proc.pid)
+        try:
+            if os.name == "posix":
+                os.killpg(self.proc.pid, signal.SIGTERM)
+            else:
+                self.proc.terminate()
+            self.proc.wait(timeout)
+        except subprocess.TimeoutExpired:
+            if os.name == "posix":
+                os.killpg(self.proc.pid, signal.SIGKILL)
+            else:
+                self.proc.kill()
+            self.proc.wait(5)
+        except ProcessLookupError:
+            pass
+
+    def raw_stats(self):
+        """The miner's own API answer (for diagnostics), or None."""
+        path = {"hiveos": "/hiveos", "srbminer": "/", "rigel": "/", "lolminer": "/"}.get(self.adapter["stats"])
+        try:
+            return http_get_json("http://127.0.0.1:%d%s" % (self.port, path), timeout=3) if path else None
+        except Exception:
+            return None
+
+    def stats(self):
+        """HiveOS stats of the child: (khs, stats_dict) or (0, None)."""
+        if self.adapter["stats"] == "hiveos":
+            try:
+                d = http_get_json("http://127.0.0.1:%d/hiveos" % self.port, timeout=3)
+                return float(d.get("khs") or 0), d.get("stats")
+            except Exception:
+                return 0.0, None
+        parser = {"srbminer": parse_srb_stats, "rigel": parse_rigel_stats,
+                  "lolminer": parse_lolminer_stats}.get(self.adapter["stats"])
+        if parser:
+            try:
+                return parser(http_get_json("http://127.0.0.1:%d/" % self.port, timeout=3))
+            except Exception:
+                return 0.0, None
+        return 0.0, None
+
+
+_GPU_CACHE = {"t": 0, "data": {}}
+
+
+def gpu_sensors():
+    """{pci_bus_decimal: (temp, fan)} from nvidia-smi, cached 10 s. Empty if unavailable."""
+    if time.time() - _GPU_CACHE["t"] < 10:
+        return _GPU_CACHE["data"]
+    data = {}
+    exe = shutil.which("nvidia-smi")
+    if exe:
+        try:
+            out = subprocess.run([exe, "--query-gpu=pci.bus,temperature.gpu,fan.speed",
+                                  "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=10).stdout
+            for line in out.splitlines():
+                parts = [x.strip() for x in line.split(",")]
+                if len(parts) == 3:
+                    to_int = lambda v: int(float(v)) if re.match(r"^[0-9.]+$", v) else 0
+                    data[int(parts[0], 16)] = (to_int(parts[1]), to_int(parts[2]))
+        except Exception:
+            pass
+    _GPU_CACHE.update(t=time.time(), data=data)
+    return data
+
+
+# --------------------------------------------------------------------------- #
+# Overclocking per algorithm (NVIDIA, through HiveOS nvtool)
+# --------------------------------------------------------------------------- #
+# HiveOS applies the OC of the flight sheet's algo only. When hiveswitch mines
+# another algo, it applies the OC given in Extra config ("oc": {"kawpow": {...}})
+# and puts the HiveOS OC (/hive-config/nvidia-oc.conf) back afterwards.
+
+NVIDIA_OC_CONF = "/hive-config/nvidia-oc.conf"
+OC_FIELDS = (  # Extra config name, HiveOS nvidia-oc.conf name, nvtool option
+    ("core_offset", "CLOCK", "--setcoreoffset"),
+    ("core_lock", "LCLOCK", "--setcore"),
+    ("mem_offset", "MEM", "--setmemoffset"),
+    ("mem_lock", "LMEM", "--setmem"),
+    ("pl", "PLIMIT", "--setpl"),
+)
+
+
+def parse_hive_oc(text):
+    """nvidia-oc.conf text -> OC dict with the Extra config names."""
+    conf = {}
+    for line in text.splitlines():
+        m = re.match(r'^\s*([A-Z_]+)=\"?([^"]*)\"?\s*$', line)
+        if m:
+            conf[m.group(1)] = m.group(2).strip()
+    return {name: conf.get(hive, "") for name, hive, _ in OC_FIELDS}
+
+
+MIN_FIXCLOCK = 500  # HiveOS: core values from 500 up are locked clocks
+
+
+def normalize_oc(oc):
+    """OC dict -> {field: "v" or "v1 v2 ..."} for every field, missing = "0". Like HiveOS
+    (/hive/sbin/nvidia-oc, MIN_FIXCLOCK=500), a core value of 500 or more is a locked clock,
+    not an offset, so HiveOS templates can be copied as they are."""
+    vals = {}
+    for name, _, _ in OC_FIELDS:
+        v = str(oc.get(name) if oc.get(name) not in (None, "") else 0).replace(",", " ").split() or ["0"]
+        for x in v:
+            if not re.match(r"^-?\d+$", x):
+                raise HiveSwitchError("oc %s: %r is not a whole number" % (name, x))
+        vals[name] = v
+    n = max(len(v) for v in vals.values())
+    offs = [vals["core_offset"][min(i, len(vals["core_offset"]) - 1)] for i in range(n)]
+    if any(int(x) >= MIN_FIXCLOCK for x in offs):
+        locks = [vals["core_lock"][min(i, len(vals["core_lock"]) - 1)] for i in range(n)]
+        vals["core_lock"] = [o if int(o) >= MIN_FIXCLOCK else l for o, l in zip(offs, locks)]
+        vals["core_offset"] = ["0" if int(o) >= MIN_FIXCLOCK else o for o in offs]
+    out = {}
+    for name, v in vals.items():
+        out[name] = v[0] if len(set(v)) == 1 else " ".join(v)
+    return out
+
+
+def oc_commands(oc, gpu_count):
+    """nvtool argument lists for an OC dict. Missing/empty fields go back to the driver default (0).
+    A field can be one value for all GPUs or one value per GPU separated by spaces, like in HiveOS."""
+    norm = normalize_oc(oc)
+    per_gpu = {opt: norm[name].split() for name, _, opt in OC_FIELDS}
+    if all(len(v) == 1 for v in per_gpu.values()):
+        cmd = []
+        for _, _, opt in OC_FIELDS:
+            cmd += [opt, per_gpu[opt][0]]
+        return [cmd]
+    cmds = []
+    for i in range(gpu_count):
+        cmd = ["-i", str(i)]
+        for _, _, opt in OC_FIELDS:
+            vals = per_gpu[opt]
+            cmd += [opt, vals[i] if i < len(vals) else vals[-1]]
+        cmds.append(cmd)
+    return cmds
+
+
+def oc_label(oc):
+    norm = normalize_oc(oc)  # shows "core_lock 1100" for "core=1100", as applied
+    return ", ".join("%s %s" % (name, v) for name, v in norm.items() if v != "0")
+
+
+def apply_oc(oc, label):
+    """Apply an OC dict with nvtool. Returns True on success."""
+    exe = shutil.which("nvtool")
+    if not exe:
+        log.warning("OC %s: nvtool not found, OC not changed", label)
+        return False
+    try:
+        count = int(subprocess.run([exe, "--gpucount"], capture_output=True, text=True, timeout=20)
+                    .stdout.strip().split()[-1])
+    except Exception:
+        count = 0
+    ok = True
+    for cmd in oc_commands(oc, count):
+        r = subprocess.run([exe, "--quiet"] + cmd, capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            ok = False
+            log.warning("OC %s: nvtool %s failed: %s", label, " ".join(cmd), (r.stderr or r.stdout).strip()[:300])
+    log.info("OC %s applied: %s", label, oc_label(oc) or "driver defaults")
+    return ok
+
+
+XID_RE = re.compile(r"^\[\s*([\d.]+)\].*NVRM: Xid \(PCI:([0-9a-fA-F:.]+)\): (\d+)")
+
+
+def gpu_xids():
+    """NVIDIA driver errors from the kernel log: [(seconds since boot, PCI address, Xid code)].
+    E.g. "NVRM: Xid (PCI:0000:03:00): 109, ... CTX SWITCH TIMEOUT" after a too high core clock."""
+    try:
+        out = subprocess.run(["dmesg"], capture_output=True, text=True, timeout=10).stdout
+    except Exception:
+        return []
+    xids = []
+    for line in out.splitlines():
+        m = XID_RE.match(line)
+        if m:
+            xids.append((float(m.group(1)), m.group(2), int(m.group(3))))
+    return xids
+
+
+def gpu_signature():
+    """'name|driver' per GPU from nvidia-smi, or '' if unavailable."""
+    exe = shutil.which("nvidia-smi")
+    if not exe:
+        return ""
+    try:
+        out = subprocess.run([exe, "--query-gpu=name,driver_version", "--format=csv,noheader"],
+                             capture_output=True, text=True, timeout=10).stdout
+    except Exception:
+        return ""
+    return ";".join(line.strip() for line in out.splitlines() if line.strip())
+
+
+def gpu_locks():
+    """[(core lock MHz, mem lock MHz)] by GPU index from `nvtool --csv -d --clocksinfo`
+    (lines "0;1875;810;"), None for a value that is not a number, [] if unavailable."""
+    exe = shutil.which("nvtool")
+    if not exe:
+        return []
+    try:
+        out = subprocess.run([exe, "--csv", "-d", "--clocksinfo"], capture_output=True, text=True,
+                             timeout=20).stdout
+    except Exception:
+        return []
+    num = lambda x: int(x) if re.match(r"^\d+$", x.strip()) else None
+    locks = {}
+    for line in out.splitlines():
+        f = line.strip().split(";")
+        if len(f) >= 3 and re.match(r"^\d+$", f[0]):
+            locks[int(f[0])] = (num(f[1]), num(f[2]))
+    return [locks.get(i, (None, None)) for i in range(max(locks) + 1)] if locks else []
+
+
+def gpu_buses():
+    """PCI bus number (int) of each GPU, by nvidia-smi index (= nvtool index), or []."""
+    exe = shutil.which("nvidia-smi")
+    if not exe:
+        return []
+    try:
+        out = subprocess.run([exe, "--query-gpu=pci.bus", "--format=csv,noheader"],
+                             capture_output=True, text=True, timeout=10).stdout
+        return [int(x.strip(), 16) for x in out.splitlines() if x.strip()]
+    except Exception:
+        return []
+
+
+def xid_bus(pci):
+    """'0000:03:00' (Xid line) -> 3."""
+    try:
+        return int(pci.split(":")[-2], 16)
+    except (IndexError, ValueError):
+        return None
+
+
+def per_gpu_hashrate(stats, buses):
+    """Miner stats (HiveOS format: "hs" in "hs_units", default khs, in the order of "bus_numbers",
+    decimal) -> hashrate in H/s per GPU index (nvtool order), None where unknown."""
+    n = len(buses)
+    out = [None] * n
+    if not isinstance(stats, dict) or not isinstance(stats.get("hs"), list):
+        return out
+    mult = {"hs": 1.0, "khs": 1e3, "mhs": 1e6, "ghs": 1e9, "ths": 1e12}.get(str(stats.get("hs_units") or "khs").lower(), 1e3)
+    hs = [v * mult if isinstance(v, (int, float)) else None for v in stats["hs"]]
+    bn = stats.get("bus_numbers")
+    if isinstance(bn, list) and len(bn) == len(hs):
+        idx = {b: i for i, b in enumerate(buses)}
+        for b, v in zip(bn, hs):
+            if b in idx:
+                out[idx[b]] = v
+    elif len(hs) == n:
+        out = hs
+    return out
+
+
+class OcTuner(object):
+    """Finds, GPU by GPU, the highest stable clock for one OC field ("core": core_lock, or core
+    offset without a lock; "mem": mem_lock or mem offset). The power limit is the one given
+    and never changed. Rounds: measure the starting OC, then raise every still-climbing GPU
+    one step per round. A GPU stops climbing when:
+      - it fails (GPU error, no hashrate): kept one step below its last stable value (margin),
+      - its hashrate no longer rises (clock capped by power or temperature): last stable value,
+      - it reached max_steps.
+    Then the final values run a long validation; a GPU failing there goes one step down.
+    result() returns "next" (apply oc() and measure again), "done" or "abort"."""
+
+    MIN_GAIN = 0.002       # hashrate gain needed to keep a step (0.2 %)
+    MAX_FAILS = 8          # failures in total before giving up
+    MAX_VALIDATIONS = 3
+
+    def __init__(self, base, gpus, what="core", max_steps=10, step=None):
+        norm = normalize_oc(base)
+        locked = lambda f: any(int(x) > 0 for x in norm[f].split())
+        if what == "core":
+            self.field, self.step = ("core_lock", 15) if locked("core_lock") else ("core_offset", 15)
+        elif what == "mem":
+            self.field, self.step = ("mem_lock", 25) if locked("mem_lock") else ("mem_offset", 100)
+        else:
+            raise HiveSwitchError("tune: what=%r, expected core or mem" % what)
+        if step:
+            self.step = int(step)
+        self.base, self.n, self.max_steps = norm, gpus, max_steps
+        v = norm[self.field].split()
+        self.start = [int(v[min(i, len(v) - 1)]) for i in range(gpus)]
+        self.good, self.cur = list(self.start), list(self.start)
+        self.best = [None] * gpus
+        self.first = [None] * gpus
+        self.state = ["climb"] * gpus
+        self.why = [""] * gpus
+        self.steps = [0] * gpus
+        self.fails = [0] * gpus
+        self.phase = "base"
+        self.retried = False
+        self.validations = 0
+        self.error = None
+
+    def oc(self):
+        d = dict(self.base)
+        d[self.field] = " ".join(str(x) for x in self.cur)
+        return d
+
+    def final_oc(self):
+        d = dict(self.base)
+        d[self.field] = " ".join(str(x) for x in self.good)
+        return d
+
+    def _up(self):
+        for i in range(self.n):
+            self.cur[i] = self.good[i]
+            if self.state[i] != "climb":
+                continue
+            if self.steps[i] >= self.max_steps:
+                self.state[i], self.why[i] = "max", "%d steps" % self.max_steps
+                continue
+            self.cur[i] = self.good[i] + self.step
+            self.steps[i] += 1
+        if "climb" not in self.state:
+            self.phase = "validate"
+
+    def _fail(self, i, why):
+        self.fails[i] += 1
+        self.good[i] -= self.step
+        self.state[i], self.why[i] = "failed", why
+
+    def result(self, hs, bad=(), unattributed=None):
+        bad = set(bad)
+        if unattributed and not bad:
+            if not self.retried:  # once: could be the pool or a fluke
+                self.retried = True
+                return "next"
+            changed = {i for i in range(self.n) if self.cur[i] != self.good[i]}
+            bad = changed if self.phase == "climb" and changed else set(range(self.n))
+        self.retried = False
+        cut = bool(unattributed)  # round cut short: GPUs without a measurement are measured again
+        why = unattributed or "GPU error"
+        if self.phase == "base":
+            if bad or any(not h for h in hs):
+                self.error = "the starting OC is not stable (%s)" % why
+                return "abort"
+            self.best, self.first = list(hs), list(hs)
+            self.phase = "climb"
+            self._up()
+            return "next"
+        if self.phase == "climb":
+            for i in range(self.n):
+                if i in bad:
+                    self._fail(i, "%s at %d" % (why, self.cur[i]))
+                elif self.state[i] != "climb":
+                    continue
+                elif not hs[i] and cut:
+                    self.steps[i] -= 1  # same step again next round
+                elif not hs[i]:
+                    self._fail(i, "no hashrate at %d" % self.cur[i])
+                elif hs[i] < self.best[i] * (1 + self.MIN_GAIN):
+                    self.state[i], self.why[i] = "flat", "no gain at %d" % self.cur[i]
+                else:
+                    self.good[i], self.best[i] = self.cur[i], hs[i]
+            if sum(self.fails) >= self.MAX_FAILS:
+                self.error = "%d failures" % sum(self.fails)
+                return "abort"
+            self._up()
+            return "next"
+        # validate
+        if bad or any(not h for h in hs):
+            for i in range(self.n):
+                if i in bad or (not hs[i] and not cut):
+                    self._fail(i, "%s in validation at %d" % (why, self.cur[i]))
+            self.validations += 1
+            self.cur = list(self.good)
+            if self.validations >= self.MAX_VALIDATIONS or sum(self.fails) >= self.MAX_FAILS:
+                self.error = "still unstable after %d validations" % self.validations
+                return "abort"
+            return "next"
+        self.best = list(hs)
+        return "done"
+
+    def summary(self, last=None):
+        """One line per GPU: start -> result, or (failed tuning) the start and the last value tried."""
+        out = []
+        for i in range(self.n):
+            gain = ""
+            if self.first[i] and self.best[i]:
+                gain = " (%+.1f %%)" % ((self.best[i] / self.first[i] - 1) * 100)
+            if last:
+                val = "%d, last tried %s, best hashrate%s" % (self.start[i], last[i] if i < len(last) else "?",
+                                                               gain or " -")
+            else:
+                val = "%d -> %d%s" % (self.start[i], self.good[i], gain)
+            out.append("GPU%d %s %s, %s" % (i, self.field, val, self.why[i] or self.state[i]))
+        return out
+
+
+def gpu_readings():
+    """[(power W, temperature C, core clock MHz)] by GPU index from nvidia-smi, [] if unavailable."""
+    exe = shutil.which("nvidia-smi")
+    if not exe:
+        return []
+    try:
+        out = subprocess.run([exe, "--query-gpu=power.draw,temperature.gpu,clocks.sm", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=10).stdout
+    except Exception:
+        return []
+    res = []
+    for line in out.splitlines():
+        parts = [x.strip() for x in line.split(",")]
+        try:
+            res.append((float(parts[0]), int(float(parts[1])), int(float(parts[2]))))
+        except (IndexError, ValueError):
+            res.append(None)
+    return res
+
+
+def gpu_power():
+    """Total power draw (W) of the GPUs from nvidia-smi, or None if a GPU gives none."""
+    r = gpu_readings()
+    if not r or any(x is None for x in r):
+        return None
+    return sum(x[0] for x in r)
+
+
+def tune_report(r):
+    """Readable report of an OC tuning (running or finished): settings, result per GPU, every step."""
+    if not r:
+        return "No OC tuning yet. Start one with: --tune COIN --pl WATTS [--step MHz] [--minutes N]\n"
+    hm = lambda t: time.strftime("%H:%M", time.localtime(t)) if t else "?"
+    out = []
+    start = r.get("started")
+    when = time.strftime("%Y-%m-%d %H:%M", time.localtime(start)) if start else "?"
+    if not r.get("running"):
+        when += " -> %s" % hm(r.get("t"))
+    out.append("OC tuning %s (%s), %s, %s min" % (r.get("coin"), r.get("algo", "?"), when, r.get("minutes", "?")))
+    if r.get("field"):
+        out.append("Settings: pl %s W (fixed), %s step %s MHz, %s min per step + 1 min to settle, validation %s min"
+                   % (r.get("pl"), r["field"], r.get("step"), r.get("step_minutes"), r.get("validate_minutes")))
+    if r.get("running"):
+        out.append("Status: running (%s)" % r.get("phase"))
+    elif r.get("line"):
+        out.append("Status: done")
+        out.append("Put in Extra config: %s" % r["line"])
+    else:
+        out.append("Status: ended, %s. Your config OC is used (no OC to keep from this tuning)." % r.get("error"))
+    start_v = r.get("start") or []
+    final_v = (r.get("final") if r.get("running") or r.get("line") else r.get("last") or r.get("final")) or []
+    first, best = r.get("first_hs") or [], r.get("best_hs") or []
+    if start_v:
+        out.append("")
+        col = "now" if r.get("running") else "final" if r.get("line") else "last"
+        out.append("GPU   bus    start  %-5s  hashrate start -> %s" % (col, "best" if col == "last" else col))
+        for i in range(len(start_v)):
+            bus = (r.get("buses") or [])[i] if i < len(r.get("buses") or []) else None
+            a = first[i] if i < len(first) else None
+            b = best[i] if i < len(best) else None
+            gain = " (%+.1f %%)" % ((b / a - 1) * 100) if a and b else ""
+            why = (r.get("why") or [""] * len(start_v))[i] or (r.get("states") or [""] * len(start_v))[i]
+            out.append("GPU%-2d %s  %-5s  %-5s  %s -> %s%s, %s" % (
+                i, "%02x:00" % bus if bus is not None else "?    ", start_v[i], final_v[i] if i < len(final_v) else "?",
+                fmt_hashrate(a) if a else "-", fmt_hashrate(b) if b else "-", gain, why))
+    steps = r.get("steps") or []
+    if steps:
+        out.append("")
+        out.append("Steps (per GPU: clock set / real clock, hashrate, power, temperature):")
+        for st in steps:
+            ev = st.get("event")
+            out.append("%s %s%s" % (hm(st.get("t")), st.get("phase"),
+                                    " - %s on GPU %s" % (ev, ",".join(map(str, st.get("bad") or [])) or "?")
+                                    if ev else ""))
+            for i, v in enumerate(st.get("values") or []):
+                g = lambda k: (st.get(k) or [None] * (i + 1))[i] if i < len(st.get(k) or []) else None
+                h, w, c, m, lk = g("hs"), g("w"), g("temp"), g("mhz"), g("locks")
+                note = "  <- failed" if i in (st.get("bad") or []) else ""
+                if lk is not None and str(lk) != str(v):
+                    note += "  (lock read %s)" % lk
+                elif i in (st.get("relocked") or []):
+                    note += "  (lock lost, set again)"
+                out.append("  GPU%d %s / %s MHz  %s  %s  %s%s" % (
+                    i, v, m if m else "?", fmt_hashrate(h) if h else "no hashrate" if i in (st.get("bad") or []) or not ev else "not measured", "%.0f W" % w if w else "? W",
+                    "%d C" % c if c else "? C", note))
+    return "\n".join(out) + "\n"
+
+
+OC_LINE_NAMES = (("core_offset", "core"), ("core_lock", "core_lock"), ("mem_offset", "mem"),
+                 ("mem_lock", "mem_lock"), ("pl", "pl"))
+
+
+def oc_line(algo, oc):
+    """OC dict -> Extra config line: 'oc pearlhash core=180 core_lock=1890,1875 mem_lock=810 pl=280'."""
+    norm = normalize_oc(oc)
+    parts = ["%s=%s" % (short, ",".join(norm[name].split())) for name, short in OC_LINE_NAMES
+             if norm[name] != "0"]
+    return " ".join(["oc", algo] + parts)
+
+
+def median(values):
+    v = sorted(values)
+    n = len(v)
+    return (v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2.0) if n else 0.0
+
+
+def redact(cmd):
+    return cmd  # no secrets on the command line today (wallets are public); hook kept for later
+
+
+# --------------------------------------------------------------------------- #
+# Daemon
+# --------------------------------------------------------------------------- #
+
+class Daemon(object):
+    EVAL_SEC = 300          # profitability check interval
+    TICK_SEC = 5
+    WARMUP_SEC = 300        # ignore hashrate samples right after a start
+    SAMPLE_SEC = 60
+    MIN_SAMPLES = 30        # samples before the measured hashrate replaces the configured one
+    POOL_CHECK_SEC = 15
+    POOL_DOWN_SEC = 240     # no hashrate this long after a start -> pool considered down
+    SHARES_STALL_SEC = 1200  # hashing but no new accepted share this long -> pool considered down
+    FAILBACK_SEC = 1800     # on a backup pool, try the main one again after this (doubles, max 4 h)
+    BENCH_AFTER_SEC = 600   # benchmark only once the current coin has run this long
+    BENCH_WARMUP_MIN_SEC = 45   # warm-up (DAG, ramp-up): at least this long after the first hashrate,
+    BENCH_WARMUP_MAX_SEC = 240  # until the hashrate is stable (BENCH_STABLE_PCT over BENCH_STABLE_SEC),
+    BENCH_STABLE_SEC = 60       # at most BENCH_WARMUP_MAX_SEC
+    BENCH_STABLE_PCT = 2.0
+    BENCH_MEASURE_SEC = 180
+    BENCH_NO_HASH_SEC = 300
+    BENCH_REFRESH_SEC = {"on": 30 * 86400, "full": 7 * 86400}  # measured again after (autobench mode)
+    BENCH_RELEVANT = 0.5    # "on": only coins earning at least half of the top coin are measured again
+    BENCH_RETRY_SEC = 24 * 3600
+    BENCH_MAX_FAILS = 3     # automatic retries stop after this many failures in a row
+    BENCH_VERSION = 2       # benchmark results from an older version are measured again
+    TUNE_SETTLE_SEC = 60    # OC tuning: after the first hashrate, ignore this long
+    TUNE_MEASURE_SEC = 180  # then measure this long per step
+    TUNE_VALIDATE_SEC = 1800
+    TUNE_NO_HASH_SEC = 180
+    TUNE_LOCK_CHECK_SEC = 120  # read back the locked clocks every 2 min while measuring
+    power_cost = 0.0           # $/kWh, 0: electricity not deducted (set in __init__)
+    share_mark = None
+    rev_detail = {}
+
+    def __init__(self, config_path, api_port, switch_opts=None):
+        self.cfg = load_config(config_path)
+        self.worker = read_worker_name()
+        self.coins = build_coins(self.cfg, self.worker)
+        self.zpool = self.cfg["extra"].get("zpool")
+        self.zpool_status = {}
+        if self.zpool:
+            self.refresh_zpool()
+        opts = dict(self.cfg["extra"].get("switch") or {})
+        opts.update(switch_opts or {})
+        self.threshold = float(opts.get("threshold_pct", 5))
+        self.confirm = int(opts.get("confirm_minutes", 30))
+        self.hold = int(opts.get("min_hold_minutes", 60))
+        self.force = (opts.get("force_coin") or "").upper() or None
+        if self.force and self.force not in self.coins:
+            raise HiveSwitchError("force_coin %s is not in coins (%s)" % (self.force, ", ".join(self.coins)))
+        os.makedirs(DATA_DIR, exist_ok=True)
+        self.state_path = os.path.join(DATA_DIR, "state.json")
+        self.state = load_json(self.state_path, {})
+        self.state.setdefault("measured", {})
+        self.api_port = api_port
+        self.child = None
+        self.stopping = False
+        self.last_eval = 0
+        self.ranking = None          # last profitability check: revs (BTC/day), btc_usd, hashrates, time
+        self.btc_usd = (None, 0)     # (price, time fetched)
+        self.last_sample = 0
+        self.crashes = []
+        self.lock = threading.Lock()
+        self.auto_update = self.cfg["extra"].get("auto_update", True) is not False
+        self.last_update_check = 0
+        self.restart_after = False
+        self.fee = DevFeeLedger(self.state, period=DEV_FEE_PERIOD_SEC)
+        self.in_fee = False
+        self.fee_retry_at = 0
+        self.autobench = autobench_mode(opts.get("benchmark", "new"))  # automatic benchmarks, see AUTOBENCH_MODES
+        try:
+            self.power_cost = float(str(opts.get("power_cost") or 0).replace(",", ".").rstrip("$"))
+        except ValueError:
+            raise HiveSwitchError("power_cost %r: expected the electricity price in $/kWh, e.g. power_cost=0.15"
+                                  % opts.get("power_cost"))
+        if self.power_cost < 0:
+            raise HiveSwitchError("power_cost: must be 0 or more ($/kWh)")
+        self.share_mark = None       # (child, accepted, rejected) at the last sample
+        self.rev_detail = {}         # last check: per coin gross BTC/day, rejected ratio, watts, power cost
+        self.oc_by_algo = {str(k).lower(): v for k, v in (self.cfg["extra"].get("oc") or {}).items()}
+        for k, v in list(self.oc_by_algo.items()) + [(c, x["oc"]) for c, x in self.coins.items() if x.get("oc")]:
+            if not isinstance(v, dict):
+                raise HiveSwitchError("oc %s: expected an object like {\"mem_offset\": 2000}" % k)
+            oc_commands(v, 1)  # validates the values
+        # Unknown at start: the HiveOS OC was seen reset to stock clocks across a miner restart
+        # (2026-12-01, nothing logged), so the first start always applies the OC it needs.
+        self.oc_current = None
+        self.bench = None            # running benchmark
+        self.bench_queue = []        # benchmarks asked from the shell (--bench, GET /bench)
+        self.tune = None             # running OC tuning
+        self.tune_request = None
+        self.check_gpus()
+        self.state.pop("benchnow_done", None)  # older versions
+        self.url_idx = {}            # coin -> index of the pool URL in use
+        self.pool_fails = 0          # consecutive pool failovers without a healthy pool
+        self.failback_delay = self.FAILBACK_SEC
+        self.backup_since = None
+        self.last_pool_check = 0
+        self.health = None
+        self.xid_mark = max([x[0] for x in gpu_xids()] or [0])  # GPU errors already in the log
+
+    # -- profitability ---------------------------------------------------- #
+    def hashrate(self, key):
+        m = self.state["measured"].get(key)
+        if m and m.get("n", 0) >= self.MIN_SAMPLES and self.oc_matches(m.get("oc"), key):
+            return m["hs"]
+        return self.coins[key]["hashrate_hs"]
+
+    def refresh_zpool(self):
+        """Fetch zpool's status and add its algos as coins. Returns the status ({} on error)."""
+        try:
+            self.zpool_status = http_get_json(ZPOOL_STATUS_URL)
+        except Exception as e:
+            log.warning("zpool: cannot read %s (%s)", ZPOOL_STATUS_URL, e)
+            return {}
+        new = {k: c for k, c in zpool_coins(self.zpool, self.zpool_status, self.worker).items()
+               if k not in self.coins}
+        if new:
+            self.coins.update(new)
+            log.info("zpool: %d algos paid in %s to %s: %s", len(new), self.zpool.get("currency") or "BTC",
+                     self.zpool["address"], ", ".join(sorted(new)))
+        return self.zpool_status
+
+    def revenues(self):
+        zstatus = self.refresh_zpool() if self.zpool else {}  # may add coins
+        if len(self.coins) == 1:
+            return {k: 1.0 for k in self.coins}
+        try:
+            wtm = http_get_json(WTM_COINS_URL).get("coins", {})
+        except Exception as e:
+            log.warning("WhatToMine: %s", e)
+            wtm = {}
+        self.wtm = wtm
+        self.wtm_configured = set()
+        out = {}
+        for key, c in self.coins.items():
+            hs = self.hashrate(key)
+            if not hs:
+                log.warning("%s: no hashrate configured or measured, skipped (benchmark it: "
+                            "hiveswitch.py --bench %s, or 'autobench on')", key, key)
+                continue
+            if c.get("source") == "zpool":
+                st = zstatus.get(c["zpool_algo"])
+                rev = zpool_revenue(st, hs) if st else None
+                if rev is not None:
+                    out[key] = rev
+                continue
+            entry = find_wtm_coin(wtm, key, c)
+            if entry is None:
+                log.warning("%s: not found on WhatToMine (set wtm_name)", key)
+                continue
+            self.wtm_configured.update(n for n, v in wtm.items() if v is entry)
+            if entry.get("lagging"):
+                log.warning("%s: WhatToMine data is lagging (stale), skipped this round", key)
+                continue
+            res = daily_revenue(entry, hs, c["pool_fee_pct"])
+            if res:
+                out[key] = res[1]
+        return self.net_revenues(out)
+
+    def watts(self, key):
+        """GPU power draw (W) measured for a coin with its current OC, or None."""
+        m = self.state["measured"].get(key)
+        if m and m.get("w") and self.oc_matches(m.get("oc"), key):
+            return m["w"]
+        return None
+
+    def net_revenues(self, gross):
+        """Deduct rejected shares and, with power_cost, the electricity of the GPUs. A coin without
+        a power measurement is counted with the average draw of the measured ones (shown with ~)."""
+        self.rev_detail = {}
+        price = self.btc_price() if self.power_cost and gross else None
+        if self.power_cost and gross and not price:
+            log.warning("power_cost: no BTC price, electricity not deducted this round")
+        known = {k: self.watts(k) for k in gross}
+        ws = [w for w in known.values() if w]
+        avg = sum(ws) / len(ws) if ws else None
+        out = {}
+        for key, g in gross.items():
+            rej = reject_ratio(self.state["measured"].get(key))
+            d = {"gross": g, "rej": round(rej, 4)}
+            net = g * (1.0 - rej)
+            w = known[key] or avg
+            if w:
+                d["w"] = round(w)
+                if not known[key]:
+                    d["w_est"] = True
+                if price:
+                    d["power_btc"] = power_cost_btc(w, self.power_cost, price)
+                    net -= d["power_btc"]
+            out[key] = net
+            self.rev_detail[key] = d
+        return out
+
+    # -- child management ------------------------------------------------- #
+    # -- overclocking ----------------------------------------------------- #
+    def oc_for(self, job):
+        """(label, OC dict) for a miner job.
+
+        ("hive", None): the HiveOS (flight sheet) OC, for the flight sheet's algo.
+        ("stock", {}): another algo without OC in Extra config: clocks back to the driver
+        default (no offset, no lock), power limit of the flight sheet. The flight sheet OC is
+        tuned for its own algo (e.g. memory locked at 810 MHz for Pearl) and would cripple others.
+        """
+        if job.get("oc"):
+            return "%s" % job["key"], job["oc"]
+        algo = (job.get("algo") or "").lower()
+        if algo in self.oc_by_algo:
+            return algo, self.oc_by_algo[algo]
+        fs_algo = ((self.cfg.get("flight_sheet") or {}).get("algo") or "").lower()
+        if algo and fs_algo and algo != fs_algo:
+            return "stock", {}
+        return "hive", None
+
+    def oc_sig(self, key):
+        label, oc = self.oc_for(self.coins[key])
+        if label == "stock":
+            return "stock"
+        return json.dumps(normalize_oc(oc), sort_keys=True) if oc else "hive"
+
+    def hive_oc(self):
+        """The flight sheet OC (nvidia-oc.conf), normalized, or None if unreadable."""
+        try:
+            with open(NVIDIA_OC_CONF) as f:
+                return normalize_oc(parse_hive_oc(f.read()))
+        except (OSError, HiveSwitchError):
+            return None
+
+    def oc_matches(self, stored, key):
+        """Was a measurement taken with the OC this coin gets now? Compares the applied values,
+        so "hive" (flight sheet OC) matches an Extra config oc line with the same values."""
+        cur = self.oc_sig(key)
+        stored = stored or "hive"
+        if stored == cur:
+            return True
+        if "stock" in (stored, cur):
+            return False
+        def values(sig):
+            if sig == "hive":
+                return self.hive_oc()
+            try:
+                return normalize_oc(json.loads(sig))
+            except (ValueError, TypeError, AttributeError, HiveSwitchError):
+                return None
+        a, b = values(stored), values(cur)
+        return a is not None and a == b
+
+    def set_oc(self, job):
+        label, oc = self.oc_for(job)
+        if label == self.oc_current:
+            return
+        if oc is None or label == "stock":
+            try:
+                with open(NVIDIA_OC_CONF) as f:
+                    hive = parse_hive_oc(f.read())
+            except OSError as e:
+                log.warning("cannot read %s (%s), OC left as is", NVIDIA_OC_CONF, e)
+                return
+            if label == "stock" and hive.get("pl"):
+                oc, label_txt = {"pl": hive["pl"]}, "stock clocks (no OC for %s in Extra config)" % job.get("algo")
+            else:
+                oc, label_txt = hive, "HiveOS (flight sheet)"
+        else:
+            label_txt = label
+        apply_oc(oc, label_txt)
+        self.oc_current = label
+
+    def launch(self, job):
+        """Stop the running miner, set the OC for the job, start the job's miner."""
+        binary = ensure_miner(job["miner"])
+        with self.lock:
+            if self.child:
+                self.child.stop()
+            self.set_oc(job)
+            self.child = Child(job, binary, CHILD_API_PORT)
+
+    def job(self, key):
+        """Coin definition with the pool URL currently in use."""
+        c = self.coins[key]
+        return dict(c, url=c["urls"][self.url_idx.get(key, 0) % len(c["urls"])])
+
+    def start(self, key, reason, record=True):
+        if record and self.state.get("current") != key:
+            self.url_idx[key], self.pool_fails, self.backup_since = 0, 0, None  # new coin: main pool first
+        self.launch(self.job(key))
+        now = time.time()
+        self.health = {"ok": now, "acc": None, "acc_t": now, "shares": False}
+        prev = self.state.get("current")
+        self.state["current"] = key
+        if not record:
+            log.info("restarted %s (%s)", key, reason)
+            return
+        self.state["last_switch"] = time.time()
+        clear_candidate(self.state)
+        hist = self.state.setdefault("history", [])
+        hist.append({"t": time.time(), "from": prev, "to": key, "reason": reason})
+        self.state["history"] = hist[-50:]
+        save_json(self.state_path, self.state)
+        log.info("mining %s (%s)", key, reason)
+        if prev and prev != key:
+            hive_message("info", "hiveswitch: %s -> %s (%s)" % (prev, key, reason))
+
+    def evaluate(self):
+        current = self.state.get("current") if (self.child and self.child.alive()) else None
+        if current not in self.coins:
+            current = None
+        try:
+            revs = self.revenues()
+        except Exception as e:
+            log.warning("profitability check failed: %s", e)
+            revs = {}
+        if revs:
+            price = self.btc_price()
+            self.ranking = {"t": time.time(), "revs": revs, "btc_usd": price,
+                            "hashrates": {k: self.hashrate(k) for k in revs},
+                            "skipped": [k for k in self.coins if k not in revs],
+                            "detail": dict(self.rev_detail)}
+            ranked = sorted(revs.items(), key=lambda kv: -kv[1])
+            if price:
+                log.info("profit/day: %s (BTC %.0f$)", ", ".join("%s=%s (%.8f BTC)" % (k, fmt_usd(v * price), v)
+                                                                 for k, v in ranked), price)
+            else:
+                log.info("BTC/day: %s", ", ".join("%s=%.8f" % kv for kv in ranked))
+            self.announce_top(revs, price)
+            self.record_profit(time.time(), revs, price, current)
+            try:
+                self.announce_new_coins(time.time(), price)
+            except Exception as e:  # a notice must never stop the switching
+                log.warning("new coins check: %s", e)
+        try:
+            self.announce_benches(revs, self.ranking.get("btc_usd") if revs and self.ranking else None)
+        except Exception as e:
+            log.warning("benchmark notice: %s", e)
+        prev = self.state.get("current")
+        if self.force:
+            target, reason = (None, "forced") if current == self.force else (self.force, "force_coin %s" % self.force)
+        elif current is None and prev in self.coins and revs and prev not in revs:
+            # starting with no data for the coin mined before: never treat "no data" as "less profitable"
+            target, reason = prev, "no profitability data for %s yet, starting on it" % prev
+        else:
+            target, reason = decide(current, revs, self.state, time.time(), self.threshold, self.confirm, self.hold)
+        if target is None and current is None:
+            prev = self.state.get("current")
+            target = prev if prev in self.coins else next(iter(self.coins))
+            reason = "no data, starting on %s" % target
+        if target:
+            self.start(target, reason)
+        else:
+            log.info("staying on %s: %s", current, reason)
+            save_json(self.state_path, self.state)
+
+    def bench_notice(self, key, revs, price):
+        """'QUANTUS = 417.00 MH/s, 1052 W, 9.12$/day, #1 (was PRL 7.91$/day)' for the HiveOS message."""
+        m = self.state["measured"].get(key) or {}
+        parts = [fmt_hashrate(m.get("hs") or self.hashrate(key) or 0)]
+        if m.get("w"):
+            parts.append("%d W" % m["w"])
+
+        def money(v):
+            return "%s/day" % fmt_usd(v * price) if price else "%.8f BTC/day" % v
+        if key in revs:
+            ranked = sorted(revs, key=lambda k: -revs[k])
+            parts.append(money(revs[key]))
+            top = ranked[0]
+            parts.append("#%d of %d" % (ranked.index(key) + 1, len(ranked)) +
+                         ("" if top == key else " (top %s %s)" % (top, money(revs[top]))))
+        else:
+            parts.append("no profitability data yet")
+        return "%s = %s" % (key, ", ".join(parts))
+
+    def announce_benches(self, revs, price):
+        """HiveOS message for each benchmark finished since the last check: hashrate, power, profit."""
+        keys = self.state.pop("bench_notify", None)
+        for key in keys or []:
+            if key not in self.coins:
+                continue
+            text = self.bench_notice(key, revs, price)
+            log.info("benchmark result: %s", text)
+            hive_message("info", "hiveswitch: benchmark " + text)
+
+    def btc_price(self):
+        """BTC price in USD, refreshed every 15 min; the last known price if the sources fail."""
+        price, t = self.btc_usd
+        if time.time() - t >= 900:
+            new = fetch_btc_usd()
+            if new:
+                self.btc_usd = (new, time.time())
+                price = new
+            elif price is None:
+                log.warning("BTC price unavailable (Coinbase, CoinGecko): profits shown in BTC only")
+        return price
+
+    def announce_top(self, revs, price):
+        """HiveOS message when another coin becomes the most profitable. Against flapping, only
+        when it leads the previously announced coin by the switch threshold (or that coin is gone)."""
+        if len(self.coins) < 2:
+            return
+        top, btc = max(revs.items(), key=lambda kv: kv[1])
+        old = self.state.get("top_announced")
+        if old == top:
+            return
+        if old in revs and btc < revs[old] + abs(revs[old]) * self.threshold / 100.0:
+            return
+        if old is not None and old not in revs and old in self.coins:
+            return  # previous top not ranked this round (being measured again, data missing): wait
+        self.state["top_announced"] = top
+        if old is None:
+            return  # first check ever: nothing changed
+        def money(v):
+            return "%s/day" % fmt_usd(v * price) if price else "%.8f BTC/day" % v
+        was = " (was %s %s)" % (old, money(revs[old])) if old in revs else " (was %s)" % old
+        hive_message("info", "hiveswitch: top coin %s %s%s" % (top, money(btc), was))
+        log.info("top coin is now %s%s", top, was)
+
+    def top_label(self, current=None):
+        """Short profit note for the HiveOS miner line (kept short: a long line pushes the
+        total hashrate out of view in the HiveOS app). ' 8.01$/d' when the current coin is the
+        most profitable, ' (top XEL 9.10$/d)' otherwise, '' if unknown."""
+        r = self.ranking
+        if not r or not r["revs"] or len(self.coins) < 2:
+            return ""
+        key, btc = max(r["revs"].items(), key=lambda kv: kv[1])
+        money = "%s/d" % fmt_usd(btc * r["btc_usd"]) if r.get("btc_usd") else ""
+        if key == current:
+            return " " + money if money else ""
+        return " (top %s%s)" % (key, " " + money if money else "")
+
+    PROFIT_HIST_DAYS = 7
+    NEW_COIN_TOP = 10              # WhatToMine top N watched for coins missing from the config
+    NEW_COIN_REMIND_SEC = 30 * 86400
+
+    def new_coins(self):
+        """WhatToMine top coins missing from the config (see wtm_top_unknown), [] without data."""
+        wtm = getattr(self, "wtm", None)
+        if not wtm:
+            return []
+        known = set(self.wtm_configured)
+        for key, c in self.coins.items():  # coins without a hashrate yet are configured too
+            e = find_wtm_coin(wtm, key, c) if c.get("source") != "zpool" else None
+            known.update(n for n, v in wtm.items() if v is e)
+        return wtm_top_unknown(wtm, known, self.NEW_COIN_TOP)
+
+    def new_coin_line(self, row):
+        rank, name, e, algo = row
+        how = "%s with %s" % (algo, pick_miner(algo)) if algo else "no supported miner"
+        return "#%d %s (%s)%s" % (rank, e.get("tag") or name, how, ", data lagging" if e.get("lagging") else "")
+
+    def announce_new_coins(self, now, price=None):
+        """HiveOS message when a coin that hiveswitch can mine enters WhatToMine's top 10 and is
+        not in the config; once per coin, again after 30 days if it is still there."""
+        done = self.state.setdefault("new_coins_announced", {})
+        rows = [r for r in self.new_coins() if r[3] and now - done.get(r[1], 0) >= self.NEW_COIN_REMIND_SEC]
+        if not rows:
+            return
+        for r in rows:
+            done[r[1]] = now
+        lines = [self.new_coin_line(r) for r in rows]
+        log.info("WhatToMine top %d, not in your config: %s. To compare it with your coins, add it "
+                 "with a pool and wallet in Extra config, then --bench it", self.NEW_COIN_TOP, "; ".join(lines))
+        short = ", ".join(lines[:5]) + (" and %d more (see /profit)" % (len(lines) - 5) if len(lines) > 5 else "")
+        hive_message("info", "hiveswitch: in WhatToMine's top %d, not in your config: %s" % (self.NEW_COIN_TOP, short))
+
+    def record_profit(self, now, revs, price, mining):
+        """Keep the first profitability check of each hour (BTC/day of every ranked coin, BTC
+        price, coin mined) for PROFIT_HIST_DAYS days, to see trends (the log restarts often)."""
+        hour = int(now // 3600) * 3600
+        hist = self.state.setdefault("profit_hist", [])
+        if hist and hist[-1].get("t") == hour:
+            return
+        entry = {"t": hour, "btc": {k: round(v, 10) for k, v in revs.items()}}
+        if not mining and self.state.get("current") in self.coins:
+            mining = self.state["current"]  # check at startup: the miner is not running yet
+        if price:
+            entry["usd"] = round(price)
+        if mining:
+            entry["mining"] = mining
+            hs = self.hashrate(mining)
+            if hs:
+                entry["hs"] = round(hs)
+        hist.append(entry)
+        cut = now - self.PROFIT_HIST_DAYS * 86400
+        self.state["profit_hist"] = [e for e in hist if e.get("t", 0) >= cut]
+
+    def history_coin(self, coin=None):
+        coin = (coin or "").upper()
+        if coin:
+            return coin
+        if self.child and self.child.alive() and self.child.coin["key"] in self.coins:
+            return self.child.coin["key"]
+        r = self.ranking
+        return max(r["revs"].items(), key=lambda kv: kv[1])[0] if r and r.get("revs") else None
+
+    def history_lines(self, coin, hourly=False):
+        return profit_history_lines(self.state.get("profit_hist") or [], coin, hourly)
+
+    def history_text(self, coin=None):
+        coin = self.history_coin(coin)
+        if not coin:
+            return "No profitability data yet.\n"
+        return "\n".join(self.history_lines(coin, hourly=True)) + "\n"
+
+    def profit_text(self):
+        cur = self.child.coin["key"] if self.child and self.child.alive() else None
+        r = self.ranking
+        if not r:
+            return "hiveswitch %s: no profitability check yet (one every %d min)\n" % (VERSION, self.EVAL_SEC // 60)
+        head = "hiveswitch %s - mining %s - checked %s" % (VERSION, cur or "nothing",
+                                                          time.strftime("%H:%M", time.localtime(r["t"])))
+        if r.get("btc_usd"):
+            head += " - BTC %.0f$" % r["btc_usd"]
+        notes = ["Pool fees and rejected shares deducted, dev fee (%g %%) not deducted." % DEV_FEE_PCT]
+        if self.power_cost:
+            notes.append("Electricity deducted: GPU draw (nvidia-smi) at %g $/kWh; ~ = not measured yet, "
+                         "average of the other coins." % self.power_cost)
+        else:
+            notes.append("Electricity not deducted (set power_cost=0.15 in Extra config, in $/kWh).")
+        hist = []
+        coin = self.history_coin()
+        if coin and self.state.get("profit_hist"):
+            hist = [""] + self.history_lines(coin) + ["Every hour: --history %s (or /history?coin=%s)" % (coin, coin)]
+        new = self.new_coins()
+        if new:
+            hist += ["", "WhatToMine top %d (its reference rig), not in your config:" % self.NEW_COIN_TOP]
+            hist += ["  " + self.new_coin_line(r) for r in new]
+        return "\n".join([head] + ranking_lines(r, cur) + notes + hist) + "\n"
+
+    def sample(self):
+        if not self.child or self.tune or time.time() - self.child.started < self.WARMUP_SEC:
+            return
+        khs, st = self.child.stats()
+        if khs <= 0:
+            return
+        key = self.child.coin["key"]
+        if key not in self.coins:
+            return
+        m = self.state["measured"].get(key)
+        if not m or not self.oc_matches(m.get("oc"), key):
+            m = self.state["measured"][key] = {"hs": khs * 1000.0, "n": 0, "oc": self.oc_sig(key)}
+        m["hs"] = m["hs"] * 0.95 + khs * 1000.0 * 0.05
+        m["n"] += 1
+        m["t"] = time.time()
+        ar = st.get("ar") if isinstance(st, dict) else None
+        try:
+            acc, rej = int(ar[0]), int(ar[1])
+        except (TypeError, ValueError, IndexError, KeyError):
+            acc = rej = None
+        if acc is not None:
+            last, self.share_mark = self.share_mark, (self.child, acc, rej)
+            if last and last[0] is self.child and acc >= last[1] and rej >= last[2]:
+                add_shares(m, acc - last[1], rej - last[2])
+        w = gpu_power()
+        if w:
+            m["w"] = round(w if not m.get("w") else m["w"] * 0.9 + w * 0.1, 1)
+
+    def check_child(self):
+        if self.child and not self.child.alive():
+            code = self.child.proc.returncode
+            key = self.child.coin["key"]
+            now = time.time()
+            self.crashes = [t for t in self.crashes if now - t < 600] + [now]
+            log.error("%s exited with code %s (%d crash(es) in 10 min)", self.child.coin["miner"], code,
+                      len(self.crashes))
+            if len(self.crashes) >= 5:
+                hive_message("danger", "hiveswitch: %s keeps crashing" % self.child.coin["miner"])
+                time.sleep(60)
+            if len(self.crashes) >= 3 and key in self.coins and len(self.coins[key]["urls"]) > 1:
+                self.crashes = []
+                return self.failover(key, "miner exited 3 times in 10 min", time.time())
+            self.start(key, "exit code %s" % code, record=False)
+
+    # -- pool failover ---------------------------------------------------- #
+    def failover(self, key, reason, now):
+        urls = self.coins[key]["urls"]
+        old = self.url_idx.get(key, 0) % len(urls)
+        new = (old + 1) % len(urls)
+        self.pool_fails += 1
+        if new != 0:
+            self.backup_since = self.backup_since or now
+        else:
+            self.backup_since = None
+        if len(urls) == 1:
+            log.warning("pool %s: %s, restarting the miner (no backup pool)", urls[0], reason)
+        else:
+            log.warning("pool %s: %s, switching to %s", urls[old], reason, urls[new])
+        if self.pool_fails == len(urls):
+            hive_message("danger", "hiveswitch: %s: no pool works (%s)" % (key, reason))
+        elif len(urls) > 1:
+            hive_message("warning", "hiveswitch: pool %s down, using %s" % (urls[old], urls[new]))
+        self.url_idx[key] = new
+        self.start(key, "pool failover", record=False)
+
+    def hive_oc_mtime(self):
+        try:
+            return os.path.getmtime(NVIDIA_OC_CONF)
+        except OSError:
+            return None
+
+    def check_hive_oc(self):
+        """HiveOS applies its OC at once when the user changes it, over the OC hiveswitch set.
+        Put back the Extra config OC of the running coin when that happens."""
+        mtime = self.hive_oc_mtime()
+        last, self.hive_oc_seen = getattr(self, "hive_oc_seen", mtime), mtime
+        if mtime == last or not self.child or not self.child.alive():
+            return
+        if self.oc_current == "hive":
+            log.info("HiveOS applied a new flight sheet OC (used for %s)", self.child.coin["key"])
+            return
+        log.warning("HiveOS applied its flight sheet OC while %s runs with the Extra config OC: "
+                    "applying the Extra config OC again (change the OC there, or keep both the same)",
+                    self.child.coin["key"])
+        self.oc_current = None
+        self.set_oc(self.child.coin)
+
+    def check_gpu_errors(self, key):
+        """No hashrate: True if the NVIDIA driver reported a new GPU error (Xid), after telling the
+        user. The miner process keeps a broken CUDA context, so the caller restarts it on the same
+        pool (KRig on 3080: back to full hashrate without a reboot)."""
+        new = [x for x in gpu_xids() if x[0] > self.xid_mark]
+        if not new:
+            return False
+        self.xid_mark = max(x[0] for x in new)
+        what = ", ".join(sorted({"Xid %d on %s" % (code, pci.replace("0000:", "")) for _, pci, code in new}))
+        log.error("GPU error while mining %s (%s): the miner stopped hashing, restarting it on the same pool. "
+                  "Lower the OC of this algo; reboot the rig if the hashrate does not come back", key, what)
+        hive_message("danger", "hiveswitch: GPU error while mining %s (%s), no hashrate, miner restarted. "
+                     "Lower the OC; reboot if it does not recover" % (key, what))
+        return True
+
+    def check_pool(self, now):
+        """Detect a dead pool (no hashrate, or no accepted share) and fail over / fail back."""
+        if not self.child or not self.child.alive() or not self.health:
+            return
+        key = self.child.coin["key"]
+        if key not in self.coins:
+            return
+        urls = self.coins[key]["urls"]
+        h = self.health
+        khs, st = self.child.stats()
+        if khs > 0:
+            h["ok"] = now
+            h.setdefault("hashing_since", now)
+            if now - h["hashing_since"] > 600 and not h["shares"]:
+                h["shares"] = None  # miner without share counters: 10 min of hashrate counts as healthy
+                self.pool_fails = 0
+        else:
+            h.pop("hashing_since", None)
+            if now - h["ok"] > 60 and self.check_gpu_errors(key):
+                # not the pool's fault: restart on the same pool, no failover
+                return self.start(key, "GPU error", record=False)
+        ar = st.get("ar") if isinstance(st, dict) else None
+        acc = ar[0] if isinstance(ar, list) and ar and isinstance(ar[0], (int, float)) else None
+        if acc is not None:
+            if h["acc"] is not None and acc > h["acc"]:
+                h["acc_t"], h["shares"] = now, True
+                if self.pool_fails:
+                    log.info("pool %s: shares accepted, pool OK", self.child.coin["url"])
+                self.pool_fails = 0
+                if self.url_idx.get(key, 0) % len(urls) == 0:
+                    self.failback_delay = self.FAILBACK_SEC
+            if h["acc"] is None or acc != h["acc"]:
+                h["acc"] = acc
+        down = self.POOL_DOWN_SEC if self.pool_fails < len(urls) else 600
+        if now - h["ok"] > down:
+            return self.failover(key, "no hashrate for %d min" % (down // 60), now)
+        if h["shares"] and now - h["acc_t"] > self.SHARES_STALL_SEC:
+            return self.failover(key, "no accepted share for %d min" % (self.SHARES_STALL_SEC // 60), now)
+        if (self.url_idx.get(key, 0) % len(urls) and self.backup_since
+                and now - self.backup_since > self.failback_delay):
+            log.info("trying the main pool %s again (on backup for %d min)", urls[0],
+                     (now - self.backup_since) // 60)
+            self.failback_delay = min(self.failback_delay * 2, 4 * 3600)
+            self.url_idx[key] = 0
+            self.backup_since = None
+            self.pool_fails = 0
+            self.start(key, "back to main pool", record=False)
+
+    # -- benchmark -------------------------------------------------------- #
+    def check_gpus(self):
+        """Forget measured hashrates when the GPUs or the driver changed."""
+        sig = gpu_signature()
+        if not sig:
+            return
+        old = self.state.get("gpu_signature")
+        if old and old != sig:
+            log.warning("GPUs or driver changed, measured hashrates reset (benchmarks will run again)")
+            self.state["measured"] = {}
+            self.state.pop("bench_failed", None)
+        self.state["gpu_signature"] = sig
+
+    def bench_failures(self, key):
+        """(count, last time) of the failed benchmarks of a coin in a row."""
+        f = (self.state.get("bench_failed") or {}).get(key)
+        if f is None:
+            return 0, 0
+        if isinstance(f, dict):
+            return f.get("n", 1), f.get("t", 0)
+        return 1, f  # older versions: time of the last failure
+
+    def bench_info(self, key, now, current=None):
+        """(needed, reason) for the automatic benchmark of a coin, in the autobench mode."""
+        if key == current:
+            return False, "mining it: measured all the time"
+        m = self.state["measured"].get(key) or {}
+        why = None
+        if not m:
+            why = "never measured"
+        elif not self.oc_matches(m.get("oc"), key):
+            why = "measured with another OC"
+        elif "bench" in m and m.get("bv", 1) < self.BENCH_VERSION and m.get("n", 0) <= self.MIN_SAMPLES:
+            why = "benchmarked by an older version"
+        elif m.get("n", 0) < self.MIN_SAMPLES:
+            why = "not enough measurements"
+        refresh = self.BENCH_REFRESH_SEC.get(self.autobench)
+        if why is None:
+            age = now - m.get("t", now)
+            if not refresh:
+                return False, "measured %s ago" % fmt_age(age)
+            if age < refresh:
+                return False, "measured %s ago, again in %s" % (fmt_age(age), fmt_age(refresh - age))
+            if self.autobench == "on":
+                r = self.ranking
+                if not r or not r.get("revs"):
+                    return False, "measured %s ago, waiting for a profitability check" % fmt_age(age)
+                top = max(r["revs"].values())
+                v = r["revs"].get(key)
+                if v is None or top <= 0:
+                    return False, "measured %s ago, no profitability data" % fmt_age(age)
+                if v < top * self.BENCH_RELEVANT:
+                    return False, "measured %s ago, not needed (%+.0f %% vs top)" % (fmt_age(age), (v / top - 1) * 100)
+            why = "measured %s ago" % fmt_age(age)
+        n, t = self.bench_failures(key)
+        if self.autobench == "off":
+            failed = "; benchmark failed %d time%s, last %s ago" % (n, "s" if n > 1 else "", fmt_age(now - t)) if n else ""
+            return False, "%s%s (autobench off: --bench %s)" % (why, failed, key)
+        if n >= self.BENCH_MAX_FAILS:
+            return False, "%s; given up after %d failed benchmarks (--bench %s to try again)" % (why, n, key)
+        if n and now - t < self.BENCH_RETRY_SEC:
+            return False, "%s; benchmark failed, retry in %s" % (why, fmt_age(self.BENCH_RETRY_SEC - (now - t)))
+        return True, why
+
+    def bench_needed(self, now, current=None):
+        """Coin to benchmark next (other than the current one, measured while it runs), or None."""
+        for key in self.coins:
+            if self.bench_info(key, now, current)[0]:
+                return key
+        return None
+
+    def bench_status_text(self):
+        now = time.time()
+        cur = self.child.coin["key"] if self.child and self.child.alive() else None
+        out = ["autobench %s: %s" % (self.autobench, AUTOBENCH_MODES[self.autobench])]
+        if self.bench:
+            out.append("Benchmark running: %s" % self.bench["key"])
+        if self.bench_queue:
+            out.append("Queued: %s" % ", ".join(self.bench_queue))
+        out.append("")
+        width = max([len(k) for k in self.coins] + [4])
+        out.append("%-*s  %-12s  %-14s  %s" % (width, "coin", "algo", "hashrate", "next benchmark"))
+        for key, c in self.coins.items():
+            m = self.state["measured"].get(key) or {}
+            hs = m.get("hs") if m.get("n", 0) >= self.MIN_SAMPLES else None
+            needed, why = self.bench_info(key, now, cur)
+            out.append("%-*s  %-12s  %-14s  %s%s" % (width, key, c.get("algo") or "?",
+                                                    fmt_hashrate(hs) if hs else "-",
+                                                    "due: " if needed else "", why))
+        return "\n".join(out) + "\n"
+
+    def bench_failed(self, key, now):
+        n = self.bench_failures(key)[0] + 1
+        self.state.setdefault("bench_failed", {})[key] = {"n": n, "t": now}
+        return n
+
+    def request_bench(self, key=None):
+        """Queue benchmarks from the local API: one coin, or every coin. Returns the queued keys."""
+        keys = [key.upper()] if key else list(self.coins)
+        unknown = [k for k in keys if k not in self.coins]
+        if unknown:
+            raise HiveSwitchError("unknown coin %s (coins: %s)" % (", ".join(unknown), ", ".join(self.coins)))
+        for k in keys:
+            if k not in self.bench_queue:
+                self.bench_queue.append(k)
+        log.info("benchmark requested: %s", ", ".join(keys))
+        return list(self.bench_queue)
+
+    def maybe_bench(self, now):
+        if not self.child or not self.child.alive() or self.child.coin["key"] not in self.coins:
+            return
+        if self.bench_queue:  # asked from the shell: no waiting
+            return self.start_bench(self.bench_queue.pop(0), now)
+        if (self.autobench == "off" or self.force or len(self.coins) < 2
+                or now - self.child.started < self.BENCH_AFTER_SEC):
+            return
+        key = self.bench_needed(now, self.child.coin["key"])
+        if key:
+            self.start_bench(key, now)
+
+    def start_bench(self, key, now):
+        job = self.job(key)
+        try:
+            ensure_miner(job["miner"])
+        except Exception as e:
+            log.warning("benchmark %s: cannot prepare %s (%s)", key, job["miner"], e)
+            self.bench_failed(key, now)
+            return
+        log.info("benchmark %s (%s): mining it about %d min on your pool %s to measure the hashrate",
+                 key, job["algo"], (self.BENCH_WARMUP_MIN_SEC + self.BENCH_MEASURE_SEC) // 60 + 1, job["url"])
+        hive_message("info", "hiveswitch: benchmark %s (%s) for about 5 min, then back to %s"
+                     % (key, job["algo"], self.child.coin["key"]))
+        self.bench = {"key": key, "back": self.child.coin["key"], "started": now, "hashing": None, "samples": [],
+                      "logged": False}
+        self.launch(job)
+
+    def tick_bench(self, now):
+        b = self.bench
+        if not self.child.alive():
+            return self.end_bench(None, "miner exited with code %s" % self.child.proc.returncode)
+        khs, _ = self.child.stats()
+        if b["hashing"] is None:
+            if khs > 0:
+                b["hashing"] = now
+            elif now - b["started"] > self.BENCH_NO_HASH_SEC:
+                return self.end_bench(None, "no hashrate after %d min" % (self.BENCH_NO_HASH_SEC // 60))
+            return
+        if b.get("measuring") is None:
+            b.setdefault("warm", []).append((now, khs))
+            warm = now - b["hashing"]
+            recent = [v for t, v in b["warm"] if t >= now - self.BENCH_STABLE_SEC]
+            stable = (warm >= self.BENCH_WARMUP_MIN_SEC and warm >= self.BENCH_STABLE_SEC and recent
+                      and min(recent) > 0
+                      and (max(recent) - min(recent)) / median(recent) * 100 <= self.BENCH_STABLE_PCT)
+            if stable or warm >= self.BENCH_WARMUP_MAX_SEC:
+                b["measuring"] = now
+                b["warmup"] = round(warm)
+                log.info("benchmark %s: hashrate %s after %d s, measuring %d s", b["key"],
+                         "stable" if stable else "still moving", warm, self.BENCH_MEASURE_SEC)
+            return
+        if khs > 0:
+            b["samples"].append(khs * 1000.0)
+            w = gpu_power()
+            if w:
+                b.setdefault("watts", []).append(w)
+            if not b["logged"] and now - b["measuring"] >= 60:
+                b["logged"] = True
+                raw = self.child.raw_stats()
+                log.info("benchmark %s: miner API sample: %s", b["key"], json.dumps(raw)[:3000] if raw else None)
+        if now - b["measuring"] >= self.BENCH_MEASURE_SEC:
+            if len(b["samples"]) < 5:
+                return self.end_bench(None, "hashrate too unstable")
+            return self.end_bench(median(b["samples"]), None)
+
+    def end_bench(self, hs, error):
+        b, self.bench = self.bench, None
+        key, now = b["key"], time.time()
+        if hs:
+            old = self.state["measured"].get(key) or {}
+            m = self.state["measured"][key] = {"hs": hs, "n": self.MIN_SAMPLES, "t": now, "bench": now,
+                                               "bv": self.BENCH_VERSION, "oc": self.oc_sig(key),
+                                               "warmup": b.get("warmup")}
+            if b.get("watts"):
+                m["w"] = round(median(b["watts"]), 1)
+            if old.get("oc") == m["oc"]:  # same OC: keep the shares counted while mining it
+                for f in ("acc", "rej"):
+                    if f in old:
+                        m[f] = old[f]
+            (self.state.get("bench_failed") or {}).pop(key, None)
+            log.info("benchmark %s: %s", key, fmt_hashrate(hs))
+            # HiveOS message with the profit at the next check (right after: last_eval = 0 below)
+            pending = self.state.setdefault("bench_notify", [])
+            if key not in pending:
+                pending.append(key)
+        else:
+            n = self.bench_failed(key, now)
+            if n >= self.BENCH_MAX_FAILS:
+                retry = "%d failures in a row: no more automatic retries (--bench %s to try again)" % (n, key)
+            else:
+                retry = "retrying in 24 h" if self.autobench != "off" else "--bench %s to try again" % key
+            log.warning("benchmark %s failed: %s (%s)", key, error, retry)
+            hive_message("warning", "hiveswitch: benchmark %s failed: %s" % (key, error))
+        save_json(self.state_path, self.state)
+        self.last_eval = 0  # re-evaluate profitability with the new data
+        self.start(b["back"], "after benchmark", record=False)
+
+    # -- OC tuning -------------------------------------------------------- #
+    def request_tune(self, key, pl, what="core", step=None, minutes=None, validate=None):
+        """Queue an OC tuning of a coin's algo, from the local API. The power limit is required:
+        tuning never goes above it. step: MHz per step (default 15 on the core); minutes: measure
+        time per step (default 3, plus 1 min to settle); validate: minutes of the final run
+        (default 30). Returns a short description."""
+        key = (key or "").upper()
+        if key not in self.coins:
+            raise HiveSwitchError("tune: unknown coin %r (coins: %s)" % (key, ", ".join(self.coins)))
+        try:
+            pl = int(pl)
+        except (TypeError, ValueError):
+            raise HiveSwitchError("tune: give the power limit in W, e.g. pl=280 (it is never exceeded)")
+        if not 100 <= pl <= 500:
+            raise HiveSwitchError("tune: pl=%d W is out of range (100-500)" % pl)
+        if what not in ("core", "mem"):
+            raise HiveSwitchError("tune: what=%r, expected core or mem" % what)
+        def number(name, v, lo, hi, default):
+            if v in (None, ""):
+                return default
+            try:
+                v = int(v)
+            except (TypeError, ValueError):
+                raise HiveSwitchError("tune: %s=%r is not a whole number" % (name, v))
+            if not lo <= v <= hi:
+                raise HiveSwitchError("tune: %s=%d is out of range (%d-%d)" % (name, v, lo, hi))
+            return v
+        step = number("step", step, 1, 500, None)
+        if what == "core" and step and step % 15:
+            # NVIDIA core clocks move by 15 MHz bins (a 3080 locked at 1880 runs at 1875): a smaller or
+            # odd step would measure the same clock twice and stop as "no gain".
+            raise HiveSwitchError("tune: step=%d, the core clock moves by 15 MHz: use 15, 30, 45..." % step)
+        minutes = number("minutes", minutes, 1, 60, self.TUNE_MEASURE_SEC // 60)
+        validate = number("validate", validate, 5, 240, self.TUNE_VALIDATE_SEC // 60)
+        if self.tune or self.tune_request:
+            raise HiveSwitchError("tune: already running (stop it with /tune?stop=1)")
+        self.tune_request = {"key": key, "pl": pl, "what": what, "step": step, "minutes": minutes,
+                             "validate": validate}
+        return ("OC tuning of %s (%s, %s) queued: pl %d W, step %s MHz, %d min per step, %d min validation"
+                % (key, self.coins[key]["algo"], what, pl, step or "default", minutes, validate))
+
+    def stop_tune(self):
+        self.tune_request = None
+        if self.tune:
+            self.tune["stop"] = True
+            return "stopping: the OC of your config is put back"
+        return "no tuning running"
+
+    def tune_record(self, now=None, t=None):
+        """Report data of a tuning (same shape as the saved state["tune"])."""
+        t = t or self.tune
+        tu = t["tuner"]
+        now = now or time.time()
+        return {"coin": t["key"], "algo": t["algo"], "started": t["started"], "t": now,
+                "minutes": round((now - t["started"]) / 60), "pl": tu.base.get("pl"), "field": tu.field,
+                "step": tu.step, "step_minutes": t["measure_sec"] // 60, "validate_minutes": t["validate_sec"] // 60,
+                "buses": t["buses"], "start": tu.start, "final": list(tu.good), "first_hs": tu.first,
+                "best_hs": tu.best, "states": list(tu.state), "why": list(tu.why), "steps": t["steps"],
+                "phase": tu.phase}
+
+    def tune_status(self):
+        if not self.tune:
+            return {"running": False, "queued": self.tune_request, "last": self.state.get("tune")}
+        return dict(self.tune_record(), running=True)
+
+    def tune_report_text(self):
+        if self.tune:
+            return tune_report(self.tune_status())
+        text = tune_report(self.state.get("tune"))
+        if self.tune_request:
+            text = "Queued: %s\n\n" % self.tune_request + text
+        return text
+
+    def begin_tune(self, now):
+        req, self.tune_request = self.tune_request, None
+        key = req["key"]
+        job = self.job(key)
+        try:
+            label, oc = self.oc_for(job)
+            if oc is None:
+                base = self.hive_oc()
+                if base is None:
+                    raise HiveSwitchError("cannot read the HiveOS OC %s" % NVIDIA_OC_CONF)
+            else:
+                base = {} if label == "stock" else oc
+            base = dict(normalize_oc(base))
+            base["pl"] = str(req["pl"])
+            buses = gpu_buses()
+            if not buses:
+                raise HiveSwitchError("nvidia-smi gives no GPU")
+            tuner = OcTuner(base, len(buses), req["what"], step=req.get("step"))
+            binary = ensure_miner(job["miner"])
+        except Exception as e:
+            log.warning("OC tune %s: cannot start (%s)", key, e)
+            self.state["tune"] = {"coin": key, "t": now, "error": str(e)}
+            return
+        back = self.child.coin["key"] if self.child and self.child.coin["key"] in self.coins else key
+        self.tune = {"key": key, "job": job, "binary": binary, "back": back, "tuner": tuner, "buses": buses,
+                     "started": now, "xids": 0, "algo": job.get("algo") or key, "stop": False, "steps": [],
+                     "measure_sec": req.get("minutes", self.TUNE_MEASURE_SEC // 60) * 60,
+                     "validate_sec": req.get("validate", self.TUNE_VALIDATE_SEC // 60) * 60}
+        log.info("OC tune %s (%s): %s from %s, step %d, pl %s W fixed; about %d min per step, then a "
+                 "%d min validation. Stop it with: curl -s 127.0.0.1:%d/tune?stop=1", key, job.get("algo"),
+                 tuner.field, " ".join(map(str, tuner.start)), tuner.step, req["pl"],
+                 (self.TUNE_SETTLE_SEC + self.tune["measure_sec"]) // 60, self.tune["validate_sec"] // 60,
+                 self.api_port)
+        hive_message("info", "hiveswitch: OC tuning of %s started (pl %s W)" % (key, req["pl"]))
+        self.tune_apply(now, restart=not (self.child and self.child.alive() and self.child.coin["key"] == key))
+
+    def tune_apply(self, now, restart):
+        t = self.tune
+        oc = t["tuner"].oc()
+        with self.lock:
+            if restart and self.child:
+                self.child.stop()
+            apply_oc(oc, "tune %s" % t["tuner"].phase)
+            self.oc_current = "tune"
+            if restart or not self.child or not self.child.alive():
+                self.child = Child(t["job"], t["binary"], CHILD_API_PORT)
+        n = len(t["buses"])
+        t["round"] = {"started": now, "hashing": None, "samples": [[] for _ in range(n)], "zero": [0] * n,
+                      "rej": None, "restarted": restart, "w": [[] for _ in range(n)], "temp": [[] for _ in range(n)],
+                      "mhz": [[] for _ in range(n)], "checked": False, "relocked": []}
+        self.tune_check_locks("applied")
+
+    def tune_check_locks(self, when):
+        """Read back the locked clocks (nvtool) and apply the step again on a GPU that does not have
+        the value set: a lock that does not hold would make the step measure another clock.
+        Returns the locks read, [] when not a locked clock or not readable."""
+        t = self.tune
+        tu = t["tuner"]
+        col = {"core_lock": 0, "mem_lock": 1}.get(tu.field)
+        if col is None:
+            return []
+        want = tu.cur
+        locks = [x[col] for x in gpu_locks()[:len(want)]]
+        wrong = [i for i, v in enumerate(locks) if v is not None and v != want[i]]
+        if wrong:
+            log.warning("OC tune: %s lock %s, %s expected (%s); applying it again", tu.field,
+                        " ".join("GPU%d %s" % (i, locks[i]) for i in wrong),
+                        " ".join(str(want[i]) for i in wrong), when)
+            with self.lock:
+                apply_oc(tu.oc(), "tune %s again" % tu.phase)
+            t["round"]["relocked"] = sorted(set(t["round"]["relocked"]) | set(wrong))
+            locks = [x[col] for x in gpu_locks()[:len(want)]]
+            still = [i for i, v in enumerate(locks) if v is not None and v != want[i]]
+            if still:
+                log.warning("OC tune: %s lock still wrong on GPU %s", tu.field, ",".join(map(str, still)))
+        t["round"]["locks"] = locks
+        return locks
+
+    def tick_tune(self, now):
+        t = self.tune
+        r = t["round"]
+        if t["stop"]:
+            return self.end_tune("stopped", None)
+        new = [x for x in gpu_xids() if x[0] > self.xid_mark]
+        if new:
+            self.xid_mark = max(x[0] for x in new)
+            t["xids"] += len(new)
+            idx = {b: i for i, b in enumerate(t["buses"])}
+            bad = {idx[xid_bus(pci)] for _, pci, _ in new if xid_bus(pci) in idx}
+            log.warning("OC tune: GPU error %s", ", ".join("Xid %d on %s" % (c, p) for _, p, c in new))
+            return self.tune_round_done(now, bad, "GPU error", restart=True)
+        if not self.child.alive():
+            return self.tune_round_done(now, set(), "miner exited", restart=True)
+        khs, st = self.child.stats()
+        if r["hashing"] is None:
+            if khs > 0:
+                r["hashing"] = now
+            elif now - r["started"] > self.TUNE_NO_HASH_SEC:
+                if r["restarted"] and t["xids"]:
+                    return self.end_tune(None, "no hashrate after a GPU error: reboot the rig")
+                return self.tune_round_done(now, set(), "no hashrate", restart=True)
+            return
+        ar = st.get("ar") if isinstance(st, dict) else None
+        rej = ar[1] if isinstance(ar, list) and len(ar) > 1 and isinstance(ar[1], (int, float)) else None
+        if now - r["hashing"] < self.TUNE_SETTLE_SEC:
+            r["rej"] = rej
+            return
+        if rej is not None and r["rej"] is not None and rej > r["rej"]:
+            return self.tune_round_done(now, set(), "rejected share", restart=False)
+        if now - (r.get("checked") or 0) >= self.TUNE_LOCK_CHECK_SEC:
+            r["checked"] = now
+            self.tune_check_locks("while measuring")
+        per = per_gpu_hashrate(st, t["buses"])
+        for i, rd in enumerate(gpu_readings()[:len(t["buses"])]):
+            if rd:
+                r["w"][i].append(rd[0])
+                r["temp"][i].append(rd[1])
+                r["mhz"][i].append(rd[2])
+        for i, v in enumerate(per):
+            if v:
+                r["samples"][i].append(v)
+                r["zero"][i] = 0
+            elif khs > 0:
+                r["zero"][i] += 1
+        bad = {i for i, z in enumerate(r["zero"]) if z >= 3}
+        if bad:
+            return self.tune_round_done(now, bad, "no hashrate", restart=True)
+        length = t["validate_sec"] if t["tuner"].phase == "validate" else t["measure_sec"]
+        if now - r["hashing"] >= self.TUNE_SETTLE_SEC + length:
+            self.tune_round_done(now, set(), None, restart=False)
+
+    def tune_round_done(self, now, bad, why, restart):
+        t = self.tune
+        tu = t["tuner"]
+        hs = [median(x) if x else None for x in t["round"]["samples"]]
+        before = list(tu.cur)
+        r = t["round"]
+        t["steps"].append({"t": now, "phase": tu.phase, "values": before, "hs": hs,
+                           "w": [round(median(x)) if x else None for x in r["w"]],
+                           "temp": [max(x) if x else None for x in r["temp"]],
+                           "mhz": [round(median(x)) if x else None for x in r["mhz"]],
+                           "event": why, "bad": sorted(bad), "locks": r.get("locks") or [],
+                           "relocked": r.get("relocked") or []})
+        if tu.phase == "base" and not why and not any(hs):
+            return self.end_tune(None, "the miner gives no hashrate per GPU, cannot tune with it")
+        action = tu.result(hs, bad, why)
+        log.info("OC tune %s: %s %s -> %s%s; next: %s", t["key"], tu.field, " ".join(map(str, before)),
+                 " ".join(fmt_hashrate(h) if h else "-" for h in hs),
+                 " (%s on GPU %s)" % (why, ",".join(map(str, sorted(bad))) or "?") if why else "",
+                 action if action in ("done", "abort") else "%s %s" % (tu.phase, " ".join(map(str, tu.cur))))
+        if action == "done":
+            return self.end_tune("done", None)
+        if action == "abort":
+            return self.end_tune(None, tu.error)
+        self.tune_apply(now, restart=restart)
+
+    def end_tune(self, reason, error):
+        t, self.tune = self.tune, None
+        tu, now = t["tuner"], time.time()
+        res = self.tune_record(now, t)
+        res.pop("phase", None)
+        res["summary"] = tu.summary()
+        if reason != "done":  # nothing final: keep the values of the last step tried
+            res["last"] = list(t["steps"][-1]["values"]) if t["steps"] else list(tu.cur)
+            res.pop("final", None)
+            res["summary"] = tu.summary(last=res["last"])
+        if reason == "done":
+            line = oc_line(t["algo"], tu.final_oc())
+            res["line"] = line
+            log.info("OC tune %s done in %d min:\n  %s\n  Put this line in Extra config (hiveswitch does "
+                     "not change your config): %s\n  Full report: --tune-status", t["key"], res["minutes"],
+                     "\n  ".join(tu.summary()), line)
+            hive_message("success", "hiveswitch: OC tuning of %s done. Put in Extra config: %s" % (t["key"], line))
+        else:
+            res["error"] = error or reason
+            log.warning("OC tune %s ended: %s; your config OC is used again\n  %s", t["key"], res["error"],
+                        "\n  ".join(res["summary"]))
+            hive_message("danger" if error and "reboot" in error else "warning",
+                         "hiveswitch: OC tuning of %s ended: %s" % (t["key"], res["error"]))
+        self.state["tune"] = res
+        save_json(self.state_path, self.state)
+        self.oc_current = None  # the configured OC goes back on at the next start
+        self.last_eval = 0
+        self.start(t["back"], "after OC tune", record=False)
+
+    # -- self-update ------------------------------------------------------ #
+    def maybe_update(self, now):
+        """Install a newer release if there is one. Returns True if the daemon must restart."""
+        self.last_update_check = now
+        if not self.auto_update:
+            return False
+        return self_update(self.state, self.state_path, now)
+
+    # -- developer fee ---------------------------------------------------- #
+    def start_fee(self, now):
+        user_key = self.child.coin["key"]
+        job = dev_fee_job(self.job(user_key))
+        slot = self.fee.s["owed"]
+        try:
+            ensure_miner(job["miner"])
+        except Exception as e:
+            log.warning("dev fee: cannot prepare %s (%s), retrying in 1 h", job["miner"], e)
+            self.fee_retry_at = now + 3600
+            return
+        self.launch(job)
+        self.in_fee = True
+        self.fee_user_key = user_key
+        self.fee_started = now
+        self.fee_mining_since = None
+        self.fee_slot = slot
+        log.info("dev fee: mining %.0f s for the developer (%s%% of mining time) as %s", slot, DEV_FEE_PCT,
+                 job["user"])
+
+    def end_fee(self, reason):
+        self.in_fee = False
+        log.info("dev fee: %s, back to %s", reason, self.fee_user_key)
+        save_json(self.state_path, self.state)
+        self.start(self.fee_user_key, "after dev fee", record=False)
+
+    def tick_fee(self, now):
+        if not self.child.alive():
+            log.warning("dev fee: miner exited, retrying in 1 h")
+            self.fee_retry_at = now + 3600
+            return self.end_fee("miner exited")
+        if self.fee_mining_since is None:
+            khs, _ = self.child.stats()
+            if khs > 0:
+                self.fee_mining_since = now
+                log.info("dev fee: hashrate after %.0f s, slot timer started", now - self.fee_started)
+            elif now - self.fee_started > 180:
+                log.warning("dev fee: no hashrate after 3 min (GPU not supported?), retrying in 6 h")
+                self.fee_retry_at = now + 6 * 3600
+                return self.end_fee("no hashrate")
+        elif now - self.fee_mining_since >= self.fee_slot:
+            self.fee.pay(self.fee_slot)
+            return self.end_fee("slot done (%.0f s)" % self.fee_slot)
+
+    def shown_key(self, child):
+        """Coin shown on the HiveOS line: the user's coin during a dev fee slot."""
+        key = child.coin["key"]
+        if key == "DEVFEE":
+            return getattr(self, "fee_user_key", None) or key
+        return key
+
+    def activity(self, child):
+        """What the miner is doing, for the HiveOS miner line: 'RVN', 'RVN bench'.
+
+        A dev fee slot shows the user's coin: the 1 % fee is disclosed in the README and every
+        slot is logged (and on /status); a "dev fee" label left on a slowly refreshed dashboard
+        made it look much longer than it is."""
+        key = self.shown_key(child)
+        if key != child.coin["key"]:
+            return key
+        if self.bench and self.bench["key"] == key:
+            return "%s bench" % key
+        if getattr(self, "tune", None) and self.tune["key"] == key:
+            return "%s OC tune" % key
+        return key
+
+    def hiveos_stats(self):
+        with self.lock:
+            child = self.child
+        if not child or not child.alive():
+            return {"khs": 0, "stats": None}
+        khs, stats = child.stats()
+        if isinstance(stats, dict):
+            if "temp" not in stats and stats.get("bus_numbers"):
+                sensors = gpu_sensors()
+                if sensors:
+                    stats["temp"] = [sensors.get(b, (0, 0))[0] for b in stats["bus_numbers"]]
+                    stats["fan"] = [sensors.get(b, (0, 0))[1] for b in stats["bus_numbers"]]
+            stats.setdefault("uptime", int(time.time() - child.started))
+            # e.g. "0.14.2 PRL 8.01$/d", "0.14.2 XEL bench (top PRL 8.01$/d)"; miner name in the log
+            stats["ver"] = "%s %s%s" % (VERSION, self.activity(child), self.top_label(self.shown_key(child)))
+            if child.coin.get("algo"):
+                stats["algo"] = child.coin["algo"]
+        return {"khs": khs, "stats": stats, "coin": child.coin["key"]}
+
+    def serve_api(self):
+        daemon = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                path, _, query = self.path.partition("?")
+                if path.rstrip("/") == "/bench/status":
+                    data = daemon.bench_status_text().encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                if path.rstrip("/") == "/bench":
+                    coin = dict(kv.partition("=")[::2] for kv in query.split("&") if kv).get("coin")
+                    try:
+                        body = {"queued": daemon.request_bench(coin),
+                                "note": "starts within a few seconds, about 5 min per coin; see the log"}
+                    except HiveSwitchError as e:
+                        body = {"error": str(e)}
+                elif path.rstrip("/") == "/tune":
+                    q = dict(kv.partition("=")[::2] for kv in query.split("&") if kv)
+                    try:
+                        if q.get("stop"):
+                            body = {"note": daemon.stop_tune()}
+                        elif q.get("coin"):
+                            body = {"note": daemon.request_tune(q["coin"], q.get("pl"), q.get("what") or "core",
+                                                                q.get("step"), q.get("minutes"), q.get("validate")),
+                                    "follow": "tail -f /var/log/miner/custom/hiveswitch.log | grep 'OC tune'"}
+                        else:
+                            body = daemon.tune_status()
+                    except HiveSwitchError as e:
+                        body = {"error": str(e)}
+                elif path.rstrip("/") in ("/profit", "/tune/report", "/history"):
+                    p = path.rstrip("/")
+                    if p == "/history":
+                        coin = dict(kv.partition("=")[::2] for kv in query.split("&") if kv).get("coin")
+                        text = daemon.history_text(coin)
+                    else:
+                        text = daemon.profit_text() if p == "/profit" else daemon.tune_report_text()
+                    data = text.encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                elif self.path.rstrip("/") == "/hiveos":
+                    body = daemon.hiveos_stats()
+                elif self.path.rstrip("/") == "/status":
+                    body = {"version": VERSION, "coins": sorted(daemon.coins),
+                            "state": {k: v for k, v in daemon.state.items() if k != "profit_hist"},
+                            "benchmark": daemon.bench and {"coin": daemon.bench["key"]},
+                            "tune": daemon.tune and {"coin": daemon.tune["key"]},
+                            "pools": {k: {"urls": c["urls"], "active": daemon.job(k)["url"]}
+                                      for k, c in daemon.coins.items()},
+                            "devfee": {"pct": DEV_FEE_PCT, "period_sec": DEV_FEE_PERIOD_SEC,
+                                       "active": daemon.in_fee, "routes": DEV_FEE_ROUTES}}
+                else:
+                    self.send_error(404)
+                    return
+                data = json.dumps(body).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *a):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", self.api_port), Handler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        return srv
+
+    def stop(self, *_):
+        self.stopping = True
+
+    def run(self):
+        log.info("hiveswitch %s, worker %s, coins: %s", VERSION, self.worker, ", ".join(self.coins))
+        for key, c in self.coins.items():
+            log.info("coin %s: %s via %s, user %s", key, c["algo"], c["url"], c["user"])
+        for algo, oc in sorted(self.oc_by_algo.items()):
+            log.info("OC for %s: %s (other algos: HiveOS OC)", algo, oc_label(oc) or "driver defaults")
+        for key, c in self.coins.items():
+            if len(c["urls"]) > 1:
+                log.info("%s pools: %s (backups used if the first one fails)", key, ", ".join(c["urls"]))
+        log.info("developer fee: %s%% of mining time (about %.0f s every %.0f min), mined for the hiveswitch "
+                 "developer. Thank you for supporting the project!", DEV_FEE_PCT,
+                 DEV_FEE_PERIOD_SEC * DEV_FEE_PCT / 100, DEV_FEE_PERIOD_SEC / 60)
+        for sig in (signal.SIGTERM, signal.SIGINT, getattr(signal, "SIGHUP", None)):
+            if sig:
+                signal.signal(sig, self.stop)
+        if self.auto_update:
+            log.info("auto-update: on (checks github.com/%s daily; set \"auto_update\": false to disable)",
+                     UPDATE_REPO)
+        if self.maybe_update(time.time()):
+            self.restart_after = True
+            return
+        srv = self.serve_api()
+        try:
+            last_tick = time.time()
+            while not self.stopping:
+                now = time.time()
+                dt, last_tick = now - last_tick, now
+                if self.in_fee:
+                    self.tick_fee(now)
+                    time.sleep(self.TICK_SEC)
+                    continue
+                if self.bench:
+                    self.fee.accrue(dt)  # benchmarks mine on the user's own pool
+                    self.tick_bench(now)
+                    time.sleep(self.TICK_SEC)
+                    continue
+                if self.tune_request and not self.tune:
+                    self.begin_tune(now)
+                if self.tune:
+                    self.fee.accrue(dt)  # tuning mines on the user's own pool; fee slot after it
+                    self.tick_tune(now)
+                    time.sleep(self.TICK_SEC)
+                    continue
+                if now - self.last_eval >= self.EVAL_SEC or self.child is None:
+                    self.last_eval = now
+                    self.evaluate()
+                else:
+                    self.check_child()
+                if now - self.last_pool_check >= self.POOL_CHECK_SEC:
+                    self.last_pool_check = now
+                    self.check_hive_oc()
+                    self.check_pool(now)
+                if self.child and self.child.alive() and self.child.coin["key"] in self.coins:
+                    self.fee.accrue(dt)
+                    if self.fee.due() and now >= self.fee_retry_at and now - self.child.started > 60:
+                        self.start_fee(now)
+                    elif not self.in_fee:
+                        self.maybe_bench(now)
+                if now - self.last_sample >= self.SAMPLE_SEC:
+                    self.last_sample = now
+                    self.sample()
+                if now - self.last_update_check >= UPDATE_CHECK_SEC and self.maybe_update(now):
+                    self.restart_after = True
+                    break
+                time.sleep(self.TICK_SEC)
+        finally:
+            if self.child:
+                self.child.stop()
+            if self.oc_current != "hive":
+                self.set_oc({"key": "", "algo": ""})  # back to the HiveOS OC
+            save_json(self.state_path, self.state)
+            srv.shutdown()
+            log.info("stopped")
+
+
+def tune_cli(args):
+    """--tune / --tune-status / --tune-stop: talk to the running hiveswitch."""
+    if args.tune and not args.pl:
+        print("--pl is required with --tune: the power limit (W) used while tuning, never exceeded, "
+              "e.g. --tune PRL --pl 280")
+        return 2
+    url = "http://127.0.0.1:%d/tune" % args.api_port
+    if args.tune_status and not (args.tune or args.tune_stop):
+        try:
+            with urllib.request.urlopen(url + "/report", timeout=10) as resp:
+                print(resp.read().decode("utf-8"), end="")
+            return 0
+        except Exception as e:
+            print("hiveswitch is not answering on %s (%s); is the miner running?" % (url, e))
+            return 1
+    if args.tune_stop:
+        url += "?stop=1"
+    elif args.tune:
+        url += "?coin=%s&pl=%d&what=%s" % (args.tune, args.pl, args.what)
+        for name in ("step", "minutes", "validate"):
+            if getattr(args, name) is not None:
+                url += "&%s=%d" % (name, getattr(args, name))
+    try:
+        body = http_get_json(url, timeout=10)
+    except Exception as e:
+        print("hiveswitch is not answering on %s (%s); is the miner running?" % (url, e))
+        return 1
+    print(json.dumps(body, indent=2))
+    return 1 if "error" in body else 0
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="hiveswitch")
+    p.add_argument("--config")
+    p.add_argument("--api-port", type=int, default=40210)
+    p.add_argument("--rank", action="store_true", help="print profitability ranking and exit")
+    p.add_argument("--tune", metavar="COIN", help="tune the OC of COIN's algo on the running hiveswitch "
+                   "(needs --pl); prints the oc line to put in Extra config at the end")
+    p.add_argument("--pl", type=int, help="power limit in W for --tune, never exceeded")
+    p.add_argument("--what", choices=("core", "mem"), default="core", help="clock to tune (default core)")
+    p.add_argument("--step", type=int, help="MHz per step for --tune (default 15 on the core, 25 on a "
+                   "memory lock, 100 on a memory offset)")
+    p.add_argument("--minutes", type=int, help="measure time per step for --tune (default 3, plus 1 to settle)")
+    p.add_argument("--validate", type=int, help="minutes of the final validation run for --tune (default 30)")
+    p.add_argument("--tune-status", action="store_true", help="show the running or last OC tuning")
+    p.add_argument("--tune-stop", action="store_true", help="stop the running OC tuning")
+    p.add_argument("--bench", nargs="?", const="", metavar="COIN",
+                   help="benchmark COIN now (about 5 min, on your pool), or every coin without COIN")
+    p.add_argument("--bench-status", action="store_true", help="measured hashrate and next benchmark of every coin")
+    p.add_argument("--history", nargs="?", const="", metavar="COIN",
+                   help="profitability history of COIN (default: the coin mined), from the running hiveswitch")
+    args = p.parse_args(argv)
+    if args.bench is not None:
+        url = "http://127.0.0.1:%d/bench" % args.api_port + ("?coin=%s" % args.bench if args.bench else "")
+        try:
+            body = http_get_json(url, timeout=10)
+        except Exception as e:
+            print("hiveswitch is not answering on %s (%s); is the miner running?" % (url, e))
+            return 1
+        print(json.dumps(body, indent=2))
+        return 1 if "error" in body else 0
+    if args.history is not None or args.bench_status:
+        url = ("http://127.0.0.1:%d/bench/status" % args.api_port if args.bench_status else
+               "http://127.0.0.1:%d/history" % args.api_port + ("?coin=%s" % args.history if args.history else ""))
+        try:
+            with urllib.request.urlopen(url, timeout=10) as resp:
+                print(resp.read().decode("utf-8"), end="")
+            return 0
+        except Exception as e:
+            print("hiveswitch is not answering on %s (%s); is the miner running?" % (url, e))
+            return 1
+    if args.tune or args.tune_status or args.tune_stop:
+        return tune_cli(args)
+    if not args.config:
+        p.error("--config is required")
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s hiveswitch %(levelname)s %(message)s",
+                        stream=sys.stdout)
+    try:
+        d = Daemon(args.config, args.api_port)
+        if args.rank:
+            revs = d.revenues()
+            ranking = {"revs": revs, "btc_usd": fetch_btc_usd(), "hashrates": {k: d.hashrate(k) for k in revs},
+                       "skipped": [k for k in d.coins if k not in revs]}
+            print("\n".join(ranking_lines(ranking)))
+            return 0
+        d.run()
+        if d.restart_after:
+            restart_self()
+        return 0
+    except HiveSwitchError as e:
+        log.error("%s", e)
+        # The config may use settings of a newer version: update first if possible.
+        if not args.rank and not auto_update_disabled(args.config):
+            os.makedirs(DATA_DIR, exist_ok=True)
+            state_path = os.path.join(DATA_DIR, "state.json")
+            if self_update(load_json(state_path, {}), state_path, time.time()):
+                restart_self()
+        hive_message("danger", "hiveswitch: %s" % e)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,1808 @@
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "hiveswitch"))
+import hiveswitch as hs  # noqa: E402
+
+
+class ParseHashrate(unittest.TestCase):
+    def test_units(self):
+        self.assertEqual(hs.parse_hashrate("520 TH/s"), 520e12)
+        self.assertEqual(hs.parse_hashrate("1.5GH"), 1.5e9)
+        self.assertEqual(hs.parse_hashrate("800 kH/s"), 800e3)
+        self.assertEqual(hs.parse_hashrate("42"), 42.0)
+        self.assertEqual(hs.parse_hashrate("130T"), 130e12)
+
+    def test_invalid(self):
+        for bad in ("", "abc", "12 XH/s", "-5 MH"):
+            with self.assertRaises(ValueError):
+                hs.parse_hashrate(bad)
+
+
+class DailyRevenue(unittest.TestCase):
+    def test_formula(self):
+        coin = {"nethash": 1e9, "block_time": "60", "block_reward": 10, "exchange_rate": 0.001}
+        coins_day, btc_day = hs.daily_revenue(coin, 1e8, fee_pct=0)
+        # 10% of network, 1440 blocks/day, 10 coins each
+        self.assertAlmostEqual(coins_day, 1440.0)
+        self.assertAlmostEqual(btc_day, 1.44)
+        coins_day, _ = hs.daily_revenue(coin, 1e8, fee_pct=1)
+        self.assertAlmostEqual(coins_day, 1425.6)
+
+    def test_bad_data(self):
+        self.assertIsNone(hs.daily_revenue({"nethash": 0, "block_time": 60, "block_reward": 1,
+                                            "exchange_rate": 1}, 1))
+        self.assertIsNone(hs.daily_revenue({}, 1))
+
+
+class Decide(unittest.TestCase):
+    T, C, H = 5.0, 30, 60  # threshold %, confirm min, hold min
+
+    def d(self, cur, rev, state, now):
+        return hs.decide(cur, rev, state, now, self.T, self.C, self.H)
+
+    def test_unmanaged_and_missing(self):
+        self.assertEqual(self.d(None, {"A": 1, "B": 2}, {}, 0)[0], "B")
+        self.assertIsNone(self.d("A", {}, {}, 0)[0])
+        self.assertIsNone(self.d("A", {"B": 1}, {}, 0)[0])
+
+    def test_already_best_clears_candidate(self):
+        st = {"candidate": "B", "candidate_since": 0}
+        self.assertIsNone(self.d("A", {"A": 2, "B": 1}, st, 0)[0])
+        self.assertNotIn("candidate", st)
+
+    def test_below_threshold(self):
+        self.assertIsNone(self.d("A", {"A": 1.0, "B": 1.04}, {}, 0)[0])
+
+    def test_confirm_then_switch(self):
+        st = {}
+        rev = {"A": 1.0, "B": 1.2}
+        self.assertIsNone(self.d("A", rev, st, 0)[0])
+        self.assertEqual(st["candidate"], "B")
+        self.assertIsNone(self.d("A", rev, st, 29 * 60)[0])
+        self.assertEqual(self.d("A", rev, st, 30 * 60)[0], "B")
+
+    def test_candidate_change_restarts_timer(self):
+        st = {}
+        self.d("A", {"A": 1.0, "B": 1.2, "C": 1.1}, st, 0)
+        self.d("A", {"A": 1.0, "B": 1.1, "C": 1.2}, st, 20 * 60)
+        self.assertEqual(st["candidate"], "C")
+        self.assertIsNone(self.d("A", {"A": 1.0, "C": 1.2}, st, 40 * 60)[0])
+        self.assertEqual(self.d("A", {"A": 1.0, "C": 1.2}, st, 50 * 60)[0], "C")
+
+    def test_min_hold(self):
+        st = {"last_switch": 0}
+        rev = {"A": 1.0, "B": 1.5}
+        self.d("A", rev, st, 0)
+        self.assertIsNone(self.d("A", rev, st, 45 * 60)[0])  # confirmed but holding
+        self.assertEqual(self.d("A", rev, st, 60 * 60)[0], "B")
+
+    def test_zero_current_revenue(self):
+        st = {}
+        self.d("A", {"A": 0.0, "B": 1.0}, st, 0)
+        self.assertEqual(self.d("A", {"A": 0.0, "B": 1.0}, st, 30 * 60)[0], "B")
+
+
+class BuildCoins(unittest.TestCase):
+    def test_from_flight_sheet(self):
+        cfg = {"flight_sheet": {"url": "stratum+ssl://prl-eu.kryptex.network:8048", "user": "krxABC/Rig2",
+                                "pass": "x", "algo": "pearlhash"}, "extra": {}, "meta_coin": "PRL"}
+        coins = hs.build_coins(cfg, "Rig2")
+        self.assertEqual(list(coins), ["PRL"])
+        self.assertEqual(coins["PRL"]["miner"], "krig")
+        self.assertIsNone(coins["PRL"]["hashrate_hs"])
+
+    def test_from_extra(self):
+        cfg = {"flight_sheet": {}, "meta_coin": None, "extra": {"coins": {
+            "prl": {"algo": "pearlhash", "url": "u", "user": "krx/%WORKER_NAME%", "hashrate": "520TH"}}}}
+        c = hs.build_coins(cfg, "Rig2")["PRL"]
+        self.assertEqual(c["user"], "krx/Rig2")
+        self.assertEqual(c["hashrate_hs"], 520e12)
+
+    FS = {"url": "stratum+ssl://prl-eu.kryptex.network:8048", "user": "krxABC/%WORKER_NAME%", "pass": "x",
+          "algo": "pearlhash"}
+
+    def test_extra_inherits_flight_sheet(self):
+        cfg = {"flight_sheet": self.FS, "meta_coin": None, "extra": {"coins": {
+            "prl": {"pool_fee_pct": 1},
+            "epic": {"algo": "progpow_epic", "url": "stratum+tcp://e:1", "user": "ew"}}}}
+        coins = hs.build_coins(cfg, "Rig2")
+        self.assertEqual(sorted(coins), ["EPIC", "PRL"])
+        self.assertEqual(coins["PRL"]["url"], self.FS["url"])
+        self.assertEqual(coins["PRL"]["user"], "krxABC/Rig2")
+        self.assertEqual(coins["PRL"]["miner"], "krig")
+        self.assertEqual(coins["PRL"]["pool_fee_pct"], 1.0)
+
+    def test_extra_adds_flight_sheet_coin(self):
+        cfg = {"flight_sheet": self.FS, "meta_coin": "PRL", "extra": {"coins": {
+            "epic": {"algo": "progpow_epic", "url": "stratum+tcp://e:1", "user": "ew"}}}}
+        coins = hs.build_coins(cfg, "Rig2")
+        self.assertEqual(sorted(coins), ["EPIC", "PRL"])
+        self.assertEqual(coins["PRL"]["user"], "krxABC/Rig2")
+
+    def test_extra_full_copy_no_duplicate(self):
+        # 0.5.0-style config: the flight sheet coin repeated in full in the JSON
+        cfg = {"flight_sheet": self.FS, "meta_coin": None, "extra": {"coins": {
+            "PRL": {"algo": "pearlhash", "url": self.FS["url"], "user": "krxABC/%WORKER_NAME%", "hashrate": "505TH"}}}}
+        self.assertEqual(list(hs.build_coins(cfg, "Rig2")), ["PRL"])
+
+    def test_extra_other_algo_does_not_inherit(self):
+        cfg = {"flight_sheet": self.FS, "meta_coin": "PRL", "extra": {"coins": {"EPIC": {"algo": "progpow_epic"}}}}
+        with self.assertRaises(hs.HiveSwitchError):
+            hs.build_coins(cfg, "Rig2")
+
+    def test_errors(self):
+        with self.assertRaises(hs.HiveSwitchError):
+            hs.build_coins({"flight_sheet": {"url": "u", "user": "w", "algo": "unknownalgo"}, "extra": {}}, None)
+        with self.assertRaises(hs.HiveSwitchError):
+            hs.build_coins({"flight_sheet": {"url": "", "user": "w", "algo": "pearlhash"}, "extra": {}}, None)
+
+
+class SrbMiner(unittest.TestCase):
+    def test_pool_url(self):
+        self.assertEqual(hs.split_pool_url("stratum+ssl://epic.pool:4000"), ("epic.pool:4000", True))
+        self.assertEqual(hs.split_pool_url("stratum+tcp://epic.pool:3333"), ("epic.pool:3333", False))
+        self.assertEqual(hs.split_pool_url("epic.pool:3333"), ("epic.pool:3333", False))
+
+    def test_args(self):
+        job = {"algo": "progpow_epic", "url": "stratum+ssl://p:1", "user": "w.%s" % "rig", "pass": None}
+        args = hs.MINERS["srbminer"]["args"](job, 40211)
+        self.assertEqual(args[:2], ["--algorithm", "progpow_epic"])
+        for a in ("--disable-cpu", "--api-enable", "--tls"):
+            self.assertIn(a, args)
+        self.assertEqual(args[args.index("--pool") + 1], "p:1")
+
+    def test_parse_stats(self):
+        d = {"algorithms": [{"name": "progpow_epic", "hashrate": {"gpu": {"gpu0": 38.9e6, "gpu1": 39.1e6,
+                                                                        "total": 78e6}},
+                             "shares": {"accepted": 7, "rejected": 1}}],
+             "gpu_devices": [{"id": 0, "bus_id": 3}, {"id": 1, "bus_id": 4}]}
+        khs, st = hs.parse_srb_stats(d)
+        self.assertAlmostEqual(khs, 78000.0)
+        self.assertEqual(st["hs"], [38900.0, 39100.0])
+        self.assertEqual(st["hs_units"], "khs")
+        self.assertEqual(st["bus_numbers"], [3, 4])
+        self.assertEqual(st["ar"], [7, 1])
+
+    def test_parse_empty(self):
+        khs, st = hs.parse_srb_stats({})
+        self.assertEqual(khs, 0)
+        self.assertEqual(st["hs"], [])
+
+    def test_algo_selects_miner(self):
+        cfg = {"flight_sheet": {}, "meta_coin": None, "extra": {"coins": {
+            "EPIC": {"algo": "progpow_epic", "url": "u", "user": "w", "hashrate": "155MH"},
+            "PRL": {"algo": "pearlhash", "url": "u", "user": "w", "hashrate": "505TH"}}}}
+        coins = hs.build_coins(cfg, "Rig2")
+        self.assertEqual(coins["EPIC"]["miner"], "srbminer")
+        self.assertEqual(coins["PRL"]["miner"], "krig")
+
+
+class FindWtmCoin(unittest.TestCase):
+    W = {"EPIC-ProgPow": {"tag": "EPIC", "algorithm": "ProgPow"},
+         "EPIC-RandomX": {"tag": "EPIC", "algorithm": "RandomX"},
+         "Pearl": {"tag": "PRL", "algorithm": "Pearl"}}
+
+    def test_lookup(self):
+        self.assertEqual(hs.find_wtm_coin(self.W, "PRL", {})["algorithm"], "Pearl")
+        self.assertEqual(hs.find_wtm_coin(self.W, "EPIC", {"algo": "progpow_epic"})["algorithm"], "ProgPow")
+        self.assertIsNone(hs.find_wtm_coin(self.W, "EPIC", {}))
+        self.assertEqual(hs.find_wtm_coin(self.W, "X", {"wtm_name": "EPIC-RandomX"})["algorithm"], "RandomX")
+
+
+class DevFee(unittest.TestCase):
+    def test_ledger_two_percent_hourly(self):
+        st = {}
+        led = hs.DevFeeLedger(st, pct=2.0, period=3600)
+        self.assertAlmostEqual(led.slot, 72.0)
+        led.accrue(3528)  # 98% of an hour mined for the user
+        self.assertTrue(led.due())
+        self.assertAlmostEqual(st["devfee"]["owed"], 72.0)
+        led.pay(72.0)
+        self.assertFalse(led.due())
+        self.assertEqual(st["devfee"]["slots"], 1)
+        # over a day: fee time / total time == 2%
+        for _ in range(24):
+            led.accrue(3528)
+            led.pay(st["devfee"]["owed"])
+        paid = st["devfee"]["paid"]
+        self.assertAlmostEqual(paid / (paid + 25 * 3528), 0.02, places=6)
+
+    def test_ledger_persists_in_state(self):
+        st = {}
+        hs.DevFeeLedger(st).accrue(1000)
+        self.assertGreater(hs.DevFeeLedger(st).s["owed"], 0)
+
+    def test_route_same_region(self):
+        job = hs.dev_fee_job({"algo": "pearlhash", "url": "stratum+ssl://prl-us.kryptex.network:8048"})
+        self.assertEqual(job["url"], "stratum+ssl://prl-us.kryptex.network:8048")
+        self.assertTrue(job["user"].endswith("/hiveswitch-fee"))
+        self.assertEqual(job["miner"], "krig")
+
+    def test_route_fallback(self):
+        job = hs.dev_fee_job({"algo": "evrprogpow", "url": "stratum+tcp://evr.pool:1"})
+        self.assertEqual(job["algo"], "pearlhash")
+        self.assertIn("kryptex.network", job["url"])
+
+
+class SelfUpdate(unittest.TestCase):
+    REL = {"tag_name": "v0.6.0", "assets": [
+        {"name": "hiveswitch.tar.gz", "browser_download_url": "u/fixed"},
+        {"name": "hiveswitch-0.6.0.tar.gz", "browser_download_url": "u/0.6.0", "digest": "sha256:abc"}]}
+
+    def test_versions(self):
+        self.assertLess(hs.parse_version("0.4.0"), hs.parse_version("v0.10.0"))
+        self.assertEqual(hs.parse_version("v1.2.3"), (1, 2, 3))
+
+    def test_find_update(self):
+        self.assertEqual(hs.find_update(self.REL, "0.5.0"), ("0.6.0", "u/0.6.0", "abc"))
+        self.assertIsNone(hs.find_update(self.REL, "0.6.0"))
+        self.assertIsNone(hs.find_update(self.REL, "0.7.0"))  # never downgrade
+        self.assertIsNone(hs.find_update({"tag_name": "v0.6.0", "assets": []}, "0.5.0"))
+
+    def test_install_update(self):
+        import tarfile, tempfile, io
+        tmp = tempfile.mkdtemp()
+        old_data = hs.DATA_DIR
+        hs.DATA_DIR = os.path.join(tmp, "data")
+        try:
+            pkg = os.path.join(tmp, "pkg")
+            os.makedirs(pkg)
+            with open(os.path.join(pkg, "config.json"), "w") as f:
+                f.write("KEEP")
+            archive = os.path.join(tmp, "a.tar.gz")
+            with tarfile.open(archive, "w:gz") as tar:
+                for name in ("hiveswitch.py", "h-manifest.conf", "h-run.sh", "h-stats.sh", "h-config.sh",
+                             "config.json"):
+                    data = ("new " + name).encode()
+                    info = tarfile.TarInfo("hiveswitch/" + name)
+                    info.size = len(data)
+                    tar.addfile(info, io.BytesIO(data))
+            hs.install_update(archive, pkg)
+            with open(os.path.join(pkg, "hiveswitch.py")) as f:
+                self.assertEqual(f.read(), "new hiveswitch.py")
+            with open(os.path.join(pkg, "config.json")) as f:
+                self.assertEqual(f.read(), "KEEP")
+        finally:
+            hs.DATA_DIR = old_data
+
+    def test_install_rejects_incomplete(self):
+        import tarfile, tempfile, io
+        tmp = tempfile.mkdtemp()
+        old_data = hs.DATA_DIR
+        hs.DATA_DIR = os.path.join(tmp, "data")
+        try:
+            archive = os.path.join(tmp, "a.tar.gz")
+            with tarfile.open(archive, "w:gz") as tar:
+                info = tarfile.TarInfo("hiveswitch/hiveswitch.py")
+                tar.addfile(info, io.BytesIO(b""))
+            with self.assertRaises(hs.HiveSwitchError):
+                hs.install_update(archive, tmp)
+        finally:
+            hs.DATA_DIR = old_data
+
+
+class PoolFailover(unittest.TestCase):
+    def test_kryptex_backups(self):
+        self.assertEqual(hs.kryptex_backups("stratum+ssl://prl-eu.kryptex.network:8048"),
+                         ["stratum+ssl://prl.kryptex.network:8048", "stratum+ssl://prl-us.kryptex.network:8048"])
+        self.assertEqual(hs.kryptex_backups("stratum+tcp://prl.kryptex.network:7048"),
+                         ["stratum+tcp://prl-eu.kryptex.network:7048", "stratum+tcp://prl-us.kryptex.network:7048"])
+        self.assertEqual(hs.kryptex_backups("stratum+ssl://evr.example.com:4444"), [])
+
+    def test_build_urls(self):
+        fs = {"url": "stratum+ssl://prl-eu.kryptex.network:8048", "user": "krx/%WORKER_NAME%", "algo": "pearlhash"}
+        c = hs.build_coins({"flight_sheet": fs, "extra": {}, "meta_coin": "PRL"}, "R")["PRL"]
+        self.assertEqual(len(c["urls"]), 3)
+        self.assertEqual(c["urls"][0], fs["url"])
+        extra = {"coins": {"PRL": {"backup_urls": []}}}
+        c = hs.build_coins({"flight_sheet": fs, "extra": extra, "meta_coin": "PRL"}, "R")["PRL"]
+        self.assertEqual(c["urls"], [fs["url"]])
+        extra = {"coins": {"PRL": {"backup_urls": "stratum+tcp://other:1"}}}
+        c = hs.build_coins({"flight_sheet": fs, "extra": extra, "meta_coin": "PRL"}, "R")["PRL"]
+        self.assertEqual(c["urls"], [fs["url"], "stratum+tcp://other:1"])
+
+
+class DecideBigGain(unittest.TestCase):
+    def test_big_gain_skips_hold(self):
+        st = {"last_switch": 1000.0}
+        revs = {"RVN": 1.0, "PRL": 13.0}
+        self.assertIsNone(hs.decide("RVN", revs, st, 1060.0, 5, 30, 60)[0])  # candidate noted
+        target, reason = hs.decide("RVN", revs, st, 1060.0 + 5 * 60, 5, 30, 60)
+        self.assertEqual(target, "PRL")  # 5 min confirm, no 60 min hold
+
+    def test_small_gain_keeps_hold(self):
+        st = {"last_switch": 1000.0}
+        revs = {"RVN": 1.0, "PRL": 1.5}
+        hs.decide("RVN", revs, st, 1060.0, 5, 30, 60)
+        self.assertIsNone(hs.decide("RVN", revs, st, 1060.0 + 31 * 60, 5, 30, 60)[0])
+
+
+class FakeChild(object):
+    instances = []
+
+    def __init__(self, coin, binary, port):
+        self.coin, self.started, self.khs, self.acc = coin, FakeChild.now, 0.0, 0
+        FakeChild.instances.append(self)
+
+    def alive(self):
+        return True
+
+    def stop(self, timeout=15):
+        pass
+
+    def stats(self):
+        return self.khs, {"ar": [self.acc, 0]}
+
+    def raw_stats(self):
+        return {"fake": True}
+
+
+class DaemonFailover(unittest.TestCase):
+    def setUp(self):
+        import json
+        import tempfile
+        self.tmp = tempfile.mkdtemp()
+        self.saved = (hs.DATA_DIR, hs.Child, hs.ensure_miner, hs.hive_message)
+        hs.DATA_DIR = self.tmp
+        hs.Child = FakeChild
+        hs.ensure_miner = lambda name: "/bin/true"
+        hs.hive_message = lambda *a: None
+        FakeChild.instances, FakeChild.now = [], 1000.0
+        cfg = os.path.join(self.tmp, "config.json")
+        with open(cfg, "w") as f:
+            json.dump({"flight_sheet": {"url": "stratum+ssl://prl-eu.kryptex.network:8048", "user": "krx/w",
+                                        "algo": "pearlhash"}, "extra": "", "meta": ""}, f)
+        self.d = hs.Daemon(cfg, 0)
+        self.d.state["current"] = None
+
+    def tearDown(self):
+        hs.DATA_DIR, hs.Child, hs.ensure_miner, hs.hive_message = self.saved
+
+    def url(self):
+        return self.d.child.coin["url"]
+
+    def test_failover_and_failback(self):
+        d = self.d
+        hs.time.time, real_time = (lambda: FakeChild.now), hs.time.time
+        try:
+            d.start("COIN", "test")
+            self.assertIn("prl-eu", self.url())
+            # pool dead: no hashrate for longer than POOL_DOWN_SEC -> first backup
+            FakeChild.now += d.POOL_DOWN_SEC + 1
+            d.check_pool(FakeChild.now)
+            self.assertEqual(self.url(), "stratum+ssl://prl.kryptex.network:8048")
+            # backup works: hashrate and shares
+            for _ in range(3):
+                FakeChild.now += 30
+                d.child.khs, d.child.acc = 1.0, d.child.acc + 5
+                d.check_pool(FakeChild.now)
+            self.assertEqual(d.pool_fails, 0)
+            self.assertIn("prl.kryptex", self.url())
+            # after FAILBACK_SEC, back to the main pool
+            FakeChild.now += d.FAILBACK_SEC
+            d.child.khs, d.child.acc = 1.0, d.child.acc + 5
+            d.check_pool(FakeChild.now)
+            self.assertIn("prl-eu", self.url())
+            self.assertEqual(d.failback_delay, 2 * d.FAILBACK_SEC)
+        finally:
+            hs.time.time = real_time
+
+    def test_gpu_error_restarts_on_same_pool(self):
+        d = self.d
+        hs.time.time, real_time = (lambda: FakeChild.now), hs.time.time
+        saved_xids = hs.gpu_xids
+        try:
+            d.start("COIN", "test")
+            FakeChild.now += 30
+            d.child.khs, d.child.acc = 1.0, 5
+            d.check_pool(FakeChild.now)
+            first = d.child
+            # Xid: hashrate drops to 0, the driver logged a GPU error
+            xid = (d.xid_mark + 10, "0000:03:00", 109)
+            hs.gpu_xids = lambda: [xid]
+            d.child.khs = 0.0
+            FakeChild.now += 31
+            d.check_pool(FakeChild.now)  # 31 s without hashrate: too early
+            self.assertIs(d.child, first)
+            FakeChild.now += 30
+            d.check_pool(FakeChild.now)
+            self.assertIsNot(d.child, first)              # miner restarted at once
+            self.assertIn("prl-eu", self.url())           # on the same pool
+            self.assertEqual(d.pool_fails, 0)
+            self.assertIsNone(d.backup_since)
+            # same Xid seen again: no second restart
+            FakeChild.now += 70
+            second = d.child
+            d.check_pool(FakeChild.now)
+            self.assertIs(d.child, second)
+        finally:
+            hs.time.time, hs.gpu_xids = real_time, saved_xids
+
+    def test_share_stall(self):
+        d = self.d
+        hs.time.time, real_time = (lambda: FakeChild.now), hs.time.time
+        try:
+            d.start("COIN", "test")
+            for _ in range(2):
+                FakeChild.now += 30
+                d.child.khs, d.child.acc = 1.0, d.child.acc + 1
+                d.check_pool(FakeChild.now)
+            # still hashing, shares stop
+            for _ in range(d.SHARES_STALL_SEC // 60 + 2):
+                FakeChild.now += 60
+                d.check_pool(FakeChild.now)
+                d.child.khs = 1.0
+            self.assertNotIn("prl-eu", self.url())
+        finally:
+            hs.time.time = real_time
+
+    def test_all_pools_down_slows_down(self):
+        d = self.d
+        hs.time.time, real_time = (lambda: FakeChild.now), hs.time.time
+        try:
+            d.start("COIN", "test")
+            for _ in range(3):
+                FakeChild.now += d.POOL_DOWN_SEC + 1
+                d.check_pool(FakeChild.now)
+            self.assertEqual(d.pool_fails, 3)
+            self.assertIn("prl-eu", self.url())  # cycled back to the main pool
+            n = len(FakeChild.instances)
+            FakeChild.now += d.POOL_DOWN_SEC + 1
+            d.check_pool(FakeChild.now)
+            self.assertEqual(len(FakeChild.instances), n)  # waits 10 min once every pool failed
+        finally:
+            hs.time.time = real_time
+
+
+class Benchmark(unittest.TestCase):
+    def setUp(self):
+        import json
+        import tempfile
+        self.tmp = tempfile.mkdtemp()
+        self.saved = (hs.DATA_DIR, hs.Child, hs.ensure_miner, hs.hive_message, hs.gpu_signature, hs.time.time)
+        hs.DATA_DIR = self.tmp
+        hs.Child = FakeChild
+        hs.ensure_miner = lambda name: "/bin/true"
+        hs.hive_message = lambda *a: None
+        hs.gpu_signature = lambda: "RTX 3080|550"
+        hs.time.time = lambda: FakeChild.now
+        FakeChild.instances, FakeChild.now = [], 1000.0
+        self.cfg = os.path.join(self.tmp, "config.json")
+        extra = {"coins": {"PRL": {"pool_fee_pct": 1},
+                           "RVN": {"algo": "kawpow", "url": "stratum+tcp://rvn.kryptex.network:7031",
+                                   "user": "krx/%WORKER_NAME%"}},
+                 "switch": {"benchmark": True}}
+        with open(self.cfg, "w") as f:
+            json.dump({"flight_sheet": {"url": "stratum+ssl://prl-eu.kryptex.network:8048", "user": "krx/w",
+                                        "algo": "pearlhash"}, "extra": json.dumps(extra),
+                       "meta": '{"custom": {"coin": "PRL"}}'}, f)
+        self.d = hs.Daemon(self.cfg, 0)
+
+    def tearDown(self):
+        hs.DATA_DIR, hs.Child, hs.ensure_miner, hs.hive_message, hs.gpu_signature, hs.time.time = self.saved
+
+    def run_bench(self, khs):
+        d = self.d
+        d.start("PRL", "test")
+        FakeChild.now += d.BENCH_AFTER_SEC + 1
+        d.maybe_bench(FakeChild.now)
+        self.assertEqual(d.bench["key"], "RVN")
+        self.assertEqual(d.child.coin["key"], "RVN")
+        while d.bench:
+            FakeChild.now += d.TICK_SEC
+            d.child.khs = khs
+            d.tick_bench(FakeChild.now)
+        return d
+
+    def test_bench_measures_and_returns(self):
+        d = self.run_bench(180000.0)  # 180 MH/s
+        self.assertEqual(d.child.coin["key"], "PRL")
+        m = d.state["measured"]["RVN"]
+        self.assertAlmostEqual(m["hs"], 180e6)
+        self.assertEqual(d.hashrate("RVN"), 180e6)
+        self.assertIsNone(d.bench_needed(FakeChild.now, "PRL"))
+
+    def test_activity_shown_in_hive_version(self):
+        d = self.d
+        d.start("PRL", "test")
+        self.assertEqual(d.activity(d.child), "PRL")
+        FakeChild.now += d.BENCH_AFTER_SEC + 1
+        d.maybe_bench(FakeChild.now)
+        self.assertEqual(d.activity(d.child), "RVN bench")
+
+    def test_old_benchmark_redone(self):
+        d = self.d
+        d.state["measured"]["RVN"] = {"hs": 13.29e6, "n": d.MIN_SAMPLES, "t": FakeChild.now, "bench": FakeChild.now,
+                                     "oc": "stock"}
+        self.assertEqual(d.bench_needed(FakeChild.now, "PRL"), "RVN")
+        d.state["measured"]["RVN"]["bv"] = d.BENCH_VERSION
+        self.assertIsNone(d.bench_needed(FakeChild.now, "PRL"))
+        d.state["measured"]["RVN"] = {"hs": 13.29e6, "n": d.MIN_SAMPLES + 5, "t": FakeChild.now, "bench": 1,
+                                     "oc": "stock"}
+        self.assertIsNone(d.bench_needed(FakeChild.now, "PRL"))  # mined since: real measurement kept
+
+    def test_start_on_previous_coin_without_data(self):
+        d = self.d
+        d.state["current"] = "PRL"
+        d.revenues = lambda: {"RVN": 1e-6}  # no data for PRL (e.g. WhatToMine lagging)
+        d.evaluate()
+        self.assertEqual(d.child.coin["key"], "PRL")
+
+    def test_manual_bench_from_api(self):
+        import json
+        import urllib.request
+        d = self.d
+        d.state["measured"]["RVN"] = {"hs": 1.0, "n": d.MIN_SAMPLES, "t": FakeChild.now, "bench": 1, "bv": 99}
+        d.start("PRL", "test")
+        srv = d.serve_api()
+        try:
+            port = srv.server_address[1]
+            url = "http://127.0.0.1:%d/bench?coin=rvn" % port
+            self.assertEqual(json.load(urllib.request.urlopen(url))["queued"], ["RVN"])
+            bad = json.load(urllib.request.urlopen("http://127.0.0.1:%d/bench?coin=XYZ" % port))
+            self.assertIn("unknown coin", bad["error"])
+        finally:
+            srv.shutdown()
+        FakeChild.now += 5  # no 10 min wait, even though RVN is already measured
+        d.maybe_bench(FakeChild.now)
+        self.assertEqual(d.bench["key"], "RVN")
+        self.assertEqual(d.activity(d.child), "RVN bench")
+        self.assertEqual(d.request_bench(), ["PRL", "RVN"])
+
+    def test_bench_failure_retries_later(self):
+        d = self.run_bench(0.0)
+        self.assertEqual(d.child.coin["key"], "PRL")
+        self.assertNotIn("RVN", d.state["measured"])
+        self.assertIsNone(d.bench_needed(FakeChild.now, "PRL"))
+        self.assertEqual(d.bench_needed(FakeChild.now + d.BENCH_RETRY_SEC, "PRL"), "RVN")
+
+    def measured(self, key, age_days):
+        self.d.state["measured"][key] = {"hs": 180e6, "n": self.d.MIN_SAMPLES, "t": FakeChild.now - age_days * 86400,
+                                         "bench": 1, "bv": self.d.BENCH_VERSION, "oc": self.d.oc_sig(key)}
+
+    def test_modes(self):
+        d, now = self.d, FakeChild.now
+        d.ranking = {"revs": {"PRL": 1e-4, "RVN": 6e-5}}
+        self.measured("RVN", 40)
+        expected = {"off": None, "new": None, "on": "RVN", "full": "RVN"}
+        for mode, want in expected.items():
+            d.autobench = mode
+            self.assertEqual(d.bench_needed(now, "PRL"), want, mode)
+        d.ranking = {"revs": {"PRL": 1e-4, "RVN": 1e-5}}  # -90 %: not worth measuring again in "on"
+        d.autobench = "on"
+        self.assertIsNone(d.bench_needed(now, "PRL"))
+        self.assertIn("not needed (-90 % vs top)", d.bench_info("RVN", now, "PRL")[1])
+        d.autobench = "full"
+        self.assertEqual(d.bench_needed(now, "PRL"), "RVN")
+        self.measured("RVN", 5)
+        self.assertIsNone(d.bench_needed(now, "PRL"))  # full: every 7 days
+        del d.state["measured"]["RVN"]
+        d.autobench = "new"
+        self.assertEqual(d.bench_needed(now, "PRL"), "RVN")  # never measured
+
+    def test_gives_up_after_3_failures(self):
+        d = self.d
+        for i in range(3):
+            self.assertEqual(d.bench_needed(FakeChild.now, "PRL"), "RVN", i)
+            d.bench_failed("RVN", FakeChild.now)
+            FakeChild.now += d.BENCH_RETRY_SEC
+        self.assertIsNone(d.bench_needed(FakeChild.now, "PRL"))
+        self.assertIn("given up after 3", d.bench_info("RVN", FakeChild.now, "PRL")[1])
+        # by hand it still runs, and a success clears the failures
+        d.state["bench_failed"]["OLD"] = 1000.0  # older format: a time
+        self.assertEqual(d.bench_failures("OLD"), (1, 1000.0))
+        d.autobench = "off"  # failures shown in every mode
+        self.assertIn("benchmark failed 3 times", d.bench_info("RVN", FakeChild.now, "PRL")[1])
+        d.autobench = "on"
+        d.request_bench("RVN")
+        d.start("PRL", "test")
+        d.maybe_bench(FakeChild.now)
+        self.assertEqual(d.bench["key"], "RVN")
+        while d.bench:
+            FakeChild.now += d.TICK_SEC
+            d.child.khs = 180000.0
+            d.tick_bench(FakeChild.now)
+        self.assertEqual(d.bench_failures("RVN"), (0, 0))
+
+    def test_adaptive_warmup(self):
+        d = self.d
+        d.start("PRL", "test")
+        d.request_bench("RVN")
+        d.maybe_bench(FakeChild.now)
+        t0 = FakeChild.now
+        khs = 0.0
+        while d.bench and d.bench.get("measuring") is None:
+            FakeChild.now += d.TICK_SEC
+            khs = min(180000.0, khs + 20000.0)  # ramps up for 45 s, then flat
+            d.child.khs = khs
+            d.tick_bench(FakeChild.now)
+        warm = d.bench["warmup"]
+        self.assertGreaterEqual(warm, 45 + 60 - 10)  # flat for a whole minute first
+        self.assertLess(warm, d.BENCH_WARMUP_MAX_SEC)
+        while d.bench:
+            FakeChild.now += d.TICK_SEC
+            d.tick_bench(FakeChild.now)
+        self.assertAlmostEqual(d.state["measured"]["RVN"]["hs"], 180e6)
+        self.assertEqual(d.state["measured"]["RVN"]["warmup"], warm)
+
+    def test_warmup_capped(self):
+        d = self.d
+        d.start("PRL", "test")
+        d.request_bench("RVN")
+        d.maybe_bench(FakeChild.now)
+        khs = 1000.0
+        while d.bench and d.bench.get("measuring") is None:
+            FakeChild.now += d.TICK_SEC
+            khs *= 1.02  # never stable
+            d.child.khs = khs
+            d.tick_bench(FakeChild.now)
+        self.assertGreaterEqual(d.bench["warmup"], d.BENCH_WARMUP_MAX_SEC)
+
+    def test_bench_status_text(self):
+        d = self.d
+        d.start("PRL", "test")
+        self.measured("RVN", 3)
+        text = d.bench_status_text()
+        self.assertIn("autobench on:", text)
+        self.assertIn("mining it: measured all the time", text)
+        self.assertIn("measured 3 d ago, again in 27 d", text)
+        self.assertIn("180.00 MH/s", text)
+
+    def test_gpu_change_resets(self):
+        d = self.run_bench(180000.0)
+        hs.save_json(d.state_path, d.state)
+        hs.gpu_signature = lambda: "RTX 4090|560"
+        d2 = hs.Daemon(self.cfg, 0)
+        self.assertEqual(d2.state["measured"], {})
+
+    def test_disabled(self):
+        import json
+        with open(self.cfg) as f:
+            raw = json.load(f)
+        extra = json.loads(raw["extra"])
+        extra["switch"] = {"benchmark": "off"}
+        raw["extra"] = json.dumps(extra)
+        with open(self.cfg, "w") as f:
+            json.dump(raw, f)
+        d = hs.Daemon(self.cfg, 0)
+        d.start("PRL", "test")
+        FakeChild.now += d.BENCH_AFTER_SEC + 1
+        d.maybe_bench(FakeChild.now)
+        self.assertIsNone(d.bench)
+
+
+class Overclock(unittest.TestCase):
+    CONF = 'CLOCK="180"\nLCLOCK="1875"\nMEM=""\nLMEM="810"\nFAN="100"\nPLIMIT="280"\nFORCESTATE=1\n'
+
+    def test_parse_hive_oc(self):
+        self.assertEqual(hs.parse_hive_oc(self.CONF),
+                         {"core_offset": "180", "core_lock": "1875", "mem_offset": "", "mem_lock": "810", "pl": "280"})
+
+    def test_commands_all_gpus(self):
+        cmds = hs.oc_commands({"core_offset": 100, "mem_offset": 2000, "pl": 300}, 4)
+        self.assertEqual(cmds, [["--setcoreoffset", "100", "--setcore", "0", "--setmemoffset", "2000",
+                                 "--setmem", "0", "--setpl", "300"]])
+
+    def test_commands_per_gpu(self):
+        cmds = hs.oc_commands(hs.parse_hive_oc('CLOCK="100 150"\nLMEM="810"\nPLIMIT="280"'), 3)
+        self.assertEqual(len(cmds), 3)
+        self.assertEqual(cmds[1][:4], ["-i", "1", "--setcoreoffset", "150"])
+        self.assertEqual(cmds[2][3], "150")  # last value repeated, like HiveOS
+        self.assertIn("810", cmds[2])
+
+    def test_bad_value(self):
+        with self.assertRaises(hs.HiveSwitchError):
+            hs.oc_commands({"mem_offset": "high"}, 1)
+
+
+class DaemonOverclock(unittest.TestCase):
+    def setUp(self):
+        import json
+        import tempfile
+        self.tmp = tempfile.mkdtemp()
+        self.saved = (hs.DATA_DIR, hs.Child, hs.ensure_miner, hs.hive_message, hs.gpu_signature, hs.apply_oc,
+                      hs.NVIDIA_OC_CONF)
+        hs.DATA_DIR = self.tmp
+        hs.Child = FakeChild
+        hs.ensure_miner = lambda name: "/bin/true"
+        hs.hive_message = lambda *a: None
+        hs.gpu_signature = lambda: ""
+        self.applied = []
+        hs.apply_oc = lambda oc, label: self.applied.append((label, oc))
+        hs.NVIDIA_OC_CONF = os.path.join(self.tmp, "nvidia-oc.conf")
+        with open(hs.NVIDIA_OC_CONF, "w") as f:
+            f.write(Overclock.CONF)
+        FakeChild.instances, FakeChild.now = [], 1000.0
+        extra = {"coins": {"PRL": {}, "RVN": {"algo": "kawpow", "url": "stratum+tcp://rvn.kryptex.network:7031",
+                                              "user": "krx/%WORKER_NAME%"}},
+                 "oc": {"kawpow": {"core_offset": 100, "mem_offset": 2000, "pl": 300}}}
+        cfg = os.path.join(self.tmp, "config.json")
+        with open(cfg, "w") as f:
+            json.dump({"flight_sheet": {"url": "stratum+ssl://prl-eu.kryptex.network:8048", "user": "krx/w",
+                                        "algo": "pearlhash"}, "extra": json.dumps(extra),
+                       "meta": '{"custom": {"coin": "PRL"}}'}, f)
+        self.d = hs.Daemon(cfg, 0)
+
+    def tearDown(self):
+        (hs.DATA_DIR, hs.Child, hs.ensure_miner, hs.hive_message, hs.gpu_signature, hs.apply_oc,
+         hs.NVIDIA_OC_CONF) = self.saved
+
+    def test_oc_follows_algo(self):
+        d = self.d
+        d.start("PRL", "test")
+        self.assertEqual(self.applied[-1][0], "HiveOS (flight sheet)")  # applied at start, not assumed
+        d.start("PRL", "restart", record=False)
+        self.assertEqual(len(self.applied), 1)  # same OC: not applied again
+        d.start("RVN", "test")
+        self.assertEqual(self.applied[-1], ("kawpow", {"core_offset": 100, "mem_offset": 2000, "pl": 300}))
+        d.start("RVN", "restart", record=False)
+        self.assertEqual(len(self.applied), 2)
+        d.start_fee(FakeChild.now)  # dev fee mines pearlhash: HiveOS OC
+        self.assertEqual(self.applied[-1][0], "HiveOS (flight sheet)")
+        self.assertEqual(d.activity(d.child), "RVN")  # HiveOS line keeps the user's coin
+        self.assertEqual(self.applied[-1][1]["mem_lock"], "810")
+
+    def test_extra_oc_put_back_when_hiveos_applies_its_own(self):
+        d = self.d
+        d.start("RVN", "test")
+        d.check_hive_oc()  # first look: remembers the file date
+        n = len(self.applied)
+        st = os.stat(hs.NVIDIA_OC_CONF)
+        os.utime(hs.NVIDIA_OC_CONF, (st.st_atime, st.st_mtime + 10))  # HiveOS applied a new OC
+        d.check_hive_oc()
+        self.assertEqual(len(self.applied), n + 1)
+        self.assertEqual(self.applied[-1][0], "kawpow")
+        d.check_hive_oc()
+        self.assertEqual(len(self.applied), n + 1)  # once
+
+    def test_other_algo_without_oc_runs_stock(self):
+        d = self.d
+        d.coins["ETC"] = dict(d.coins["RVN"], key="ETC", algo="etchash")
+        d.start("ETC", "test")
+        label, oc = self.applied[-1]
+        self.assertTrue(label.startswith("stock clocks"))
+        pl = hs.parse_hive_oc(Overclock.CONF)["pl"]
+        self.assertEqual(oc, {"pl": pl})  # no offset, no lock, flight sheet power limit
+        self.assertEqual(d.oc_sig("ETC"), "stock")
+        self.assertEqual(d.oc_sig("PRL"), "hive")
+
+    def test_measure_tied_to_oc(self):
+        d = self.d
+        d.state["measured"]["RVN"] = {"hs": 13.29e6, "n": d.MIN_SAMPLES, "t": FakeChild.now, "bench": 1, "bv": 2}
+        self.assertIsNone(d.hashrate("RVN"))  # measured with the HiveOS (PRL) OC: ignored
+        d.autobench = "new"
+        self.assertEqual(d.bench_needed(FakeChild.now, "PRL"), "RVN")
+
+
+class SimpleConfig(unittest.TestCase):
+    FS = {"url": "stratum+ssl://prl-eu.kryptex.network:8048", "user": "krxABC/%WORKER_NAME%", "pass": "x",
+          "algo": "pearlhash"}
+
+    def coins(self, text, fs=None):
+        return hs.build_coins({"flight_sheet": fs or self.FS, "extra": hs.parse_extra(text), "meta_coin": "PRL"},
+                              "Rig2")
+
+    def test_kryptex_ticker_alone(self):
+        coins = self.coins("RVN")
+        self.assertEqual(sorted(coins), ["PRL", "RVN"])
+        self.assertEqual(coins["RVN"]["algo"], "kawpow")
+        self.assertEqual(coins["RVN"]["miner"], "srbminer")
+        self.assertEqual(coins["RVN"]["url"], "stratum+tcp://rvn.kryptex.network:7031")
+        self.assertEqual(coins["RVN"]["user"], "krxABC/Rig2")
+
+    def test_full_line_and_options(self):
+        text = "\n".join([
+            "PRL fee=1   # the flight sheet coin",
+            "EPIC progpow_epic stratum+tcp://epic.pool.com:4000 WALLET.%WORKER_NAME% fee=1.5 backup=stratum+tcp://b:1",
+            "oc kawpow core=100 mem=2000 pl=300",
+            "oc EPIC core_lock=1500 mem=1000,900",
+            "switch threshold=8 hold=90 benchmark=off",
+            "auto_update off",
+        ])
+        e = hs.parse_extra(text)
+        self.assertEqual(e["oc"], {"kawpow": {"core_offset": "100", "mem_offset": "2000", "pl": "300"}})
+        self.assertEqual(e["switch"], {"threshold_pct": "8", "min_hold_minutes": "90", "benchmark": "off"})
+        self.assertIs(e["auto_update"], False)
+        coins = self.coins(text)
+        self.assertEqual(coins["PRL"]["pool_fee_pct"], 1.0)
+        self.assertEqual(coins["EPIC"]["user"], "WALLET.Rig2")
+        self.assertEqual(coins["EPIC"]["urls"], ["stratum+tcp://epic.pool.com:4000", "stratum+tcp://b:1"])
+        self.assertEqual(coins["EPIC"]["oc"], {"core_lock": "1500", "mem_offset": "1000 900"})
+
+    def test_oc_on_coin_line(self):
+        coins = self.coins("RVN kawpow stratum+tcp://rvn.kryptex.network:7031 krxABC/%WORKER_NAME% fee=1 "
+                           "core=100 mem=2000,1900 pl=300")
+        self.assertEqual(coins["RVN"]["oc"], {"core_offset": "100", "mem_offset": "2000 1900", "pl": "300"})
+        self.assertEqual(coins["RVN"]["pool_fee_pct"], 1.0)
+        self.assertNotIn("core_offset", coins["RVN"])
+
+    def test_semicolons(self):
+        e = hs.parse_extra("RVN; oc kawpow mem=2000")
+        self.assertEqual(list(e["coins"]), ["RVN"])
+        self.assertEqual(e["oc"]["kawpow"], {"mem_offset": "2000"})
+
+    def test_json_still_works(self):
+        e = hs.parse_extra('{"coins": {"RVN": {}}, "oc": {"kawpow": {"pl": 300}}}')
+        self.assertEqual(e["oc"]["kawpow"]["pl"], 300)
+        self.assertEqual(hs.parse_extra("  "), {})
+
+    def test_errors(self):
+        for bad in ("oc kawpow speed=9", "switch fast=1", "RVN colour=red", "oc core=100",
+                    "EPIC a b c d", "switch benchmark=maybe", '{"coins": '):
+            with self.assertRaises((hs.HiveSwitchError, ValueError), msg=bad):
+                hs.parse_extra(bad)
+
+    def test_non_kryptex_needs_user(self):
+        with self.assertRaises(hs.HiveSwitchError):
+            self.coins("EPIC progpow_epic stratum+tcp://epic.pool.com:4000")
+
+
+class UpdateOnBadConfig(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.mkdtemp()
+        self.saved = (hs.DATA_DIR, hs.self_update, hs.restart_self, hs.hive_message)
+        hs.DATA_DIR = self.tmp
+        self.calls = []
+        hs.self_update = lambda state, path, now: self.calls.append("update") or self.updated
+        hs.restart_self = lambda: self.calls.append("restart")
+        hs.hive_message = lambda *a: None
+
+    def tearDown(self):
+        hs.DATA_DIR, hs.self_update, hs.restart_self, hs.hive_message = self.saved
+
+    def run_main(self, extra):
+        import json
+        cfg = os.path.join(self.tmp, "config.json")
+        with open(cfg, "w") as f:
+            json.dump({"flight_sheet": {"url": "stratum+ssl://prl-eu.kryptex.network:8048", "user": "krx/w",
+                                        "algo": "pearlhash"}, "extra": extra, "meta": ""}, f)
+        return hs.main(["--config", cfg, "--api-port", "0"])
+
+    def test_unreadable_config_tries_update(self):
+        self.updated = True
+        self.run_main("RVN future_option=1")
+        self.assertEqual(self.calls, ["update", "restart"])
+
+    def test_no_update_available(self):
+        self.updated = False
+        self.assertEqual(self.run_main("RVN future_option=1"), 1)
+        self.assertEqual(self.calls, ["update"])
+
+    def test_auto_update_off_respected(self):
+        self.updated = True
+        self.assertEqual(self.run_main("RVN future_option=1; auto_update off"), 1)
+        self.assertEqual(self.calls, [])
+
+
+class NewMiners(unittest.TestCase):
+    # shapes captured on Rig2 (Rigel 1.23.2, lolMiner 1.98a), values changed to non-zero
+    RIGEL = {"name": "Rigel", "version": "1.23.2", "algorithm": "kawpow",
+             "devices": [{"id": i, "selected": True, "pci_address": bus,
+                          "monitoring_info": {"core_temperature": 50 + i, "fan_speed": 80, "power_usage": 280.0},
+                          "hashrate": {"kawpow": 45.0e6}, "solution_stat": {"kawpow": {"accepted": 3}}}
+                         for i, bus in enumerate(["03:0", "04:0", "22:0", "23:0"])],
+             "solution_stat": {"kawpow": {"accepted": 12, "rejected": 1, "invalid": 0}},
+             "hashrate": {"kawpow": 180.0e6}, "pool_hashrate": {"kawpow": 0.0}}
+    LOL = {"Workers": [{"Index": i, "PCIE_Address": bus} for i, bus in enumerate(["3:0", "4:0", "34:0", "35:0"])],
+           "Num_Algorithms": 1,
+           "Algorithms": [{"Algorithm": "Etchash", "Performance_Unit": "Mh/s", "Performance_Factor": 1000000,
+                           "Total_Performance": 388.0, "Total_Accepted": 7, "Total_Rejected": 0,
+                           "Worker_Performance": [97.0, 97.0, 97.0, 97.0]}]}
+
+    def test_rigel_stats(self):
+        khs, st = hs.parse_rigel_stats(self.RIGEL)
+        self.assertAlmostEqual(khs, 180000.0)
+        self.assertEqual(st["hs"], [45000.0] * 4)
+        self.assertEqual(st["bus_numbers"], [3, 4, 34, 35])  # hex pci_address -> decimal
+        self.assertEqual(st["temp"], [50, 51, 52, 53])
+        self.assertEqual(st["ar"], [12, 1])
+
+    def test_lolminer_stats(self):
+        khs, st = hs.parse_lolminer_stats(self.LOL)
+        self.assertAlmostEqual(khs, 388000.0)
+        self.assertEqual(st["hs"], [97000.0] * 4)
+        self.assertEqual(st["bus_numbers"], [3, 4, 34, 35])  # already decimal
+        self.assertEqual(st["ar"], [7, 0])
+
+    def test_zero_hashrate_shapes(self):
+        self.assertEqual(hs.parse_rigel_stats({"algorithm": "kawpow", "devices": [], "hashrate": {}})[0], 0.0)
+        self.assertEqual(hs.parse_lolminer_stats({"Algorithms": [{}]})[0], 0.0)
+
+    def test_args(self):
+        job = {"key": "QUAI", "algo": "kawpow", "url": "de.quai.herominers.com:1185", "user": "W", "pass": "x"}
+        a = hs.rigel_args(job, 40211)
+        self.assertEqual(a[:4], ["-a", "kawpow", "-o", "stratum+tcp://de.quai.herominers.com:1185"])
+        self.assertIn("--no-watchdog", a)
+        self.assertEqual(a[a.index("--coin") + 1], "quai")
+        self.assertNotIn("-p", a)
+        job = {"key": "NEXA", "algo": "nexapow", "url": "stratum+ssl://nexa.kryptex.network:8026", "user": "krx/r"}
+        a = hs.lolminer_args(job, 40211)
+        self.assertEqual(a[:4], ["--algo", "NEXA", "--pool", "nexa.kryptex.network:8026"])
+        self.assertEqual(a[a.index("--tls") + 1], "on")
+        self.assertEqual(a[a.index("--watchdog") + 1], "exit")
+
+    def test_miner_selection(self):
+        fs = {"url": "stratum+ssl://prl-eu.kryptex.network:8048", "user": "krxABC/%WORKER_NAME%", "algo": "pearlhash"}
+        saved = hs.has_nvidia
+        try:
+            hs.has_nvidia = lambda: True
+            coins = hs.build_coins({"flight_sheet": fs, "extra": hs.parse_extra("ALPH; NEXA; RVN"),
+                                    "meta_coin": "PRL"}, "R")
+            self.assertEqual({k: c["miner"] for k, c in coins.items()},
+                             {"PRL": "krig", "ALPH": "rigel", "NEXA": "rigel", "RVN": "srbminer"})
+            hs.has_nvidia = lambda: False  # AMD rig: Rigel is NVIDIA only
+            coins = hs.build_coins({"flight_sheet": fs, "extra": hs.parse_extra("ALPH"), "meta_coin": "PRL"}, "R")
+            self.assertEqual(coins["ALPH"]["miner"], "lolminer")
+        finally:
+            hs.has_nvidia = saved
+
+
+class Zpool(unittest.TestCase):
+    STATUS = {"kawpow": {"name": "kawpow", "port": 1325, "ssl_port": 51325, "fees": 1, "estimate_current": "0.00007519",
+                         "estimate_last24h": "0.00008994", "mbtc_mh_factor": 1000},
+              "firopow": {"name": "firopow", "port": 1326, "fees": 1, "estimate_current": "0.00000000",
+                          "estimate_last24h": "0.00000000", "mbtc_mh_factor": 1000},
+              "scrypt": {"name": "scrypt", "port": 3433, "fees": 1, "estimate_last24h": "0.1", "mbtc_mh_factor": 1}}
+
+    def setUp(self):
+        self.saved = hs.has_nvidia
+        hs.has_nvidia = lambda: True
+
+    def tearDown(self):
+        hs.has_nvidia = self.saved
+
+    def test_config_line(self):
+        e = hs.parse_extra("zpool/RVN:RAddr region=us algos=kawpow,firopow")
+        self.assertEqual(e["zpool"], {"address": "RAddr", "currency": "RVN", "region": "us",
+                                      "algos": ["kawpow", "firopow"]})
+        for bad in ("zpool", "zpool bc1q", "zpool/RVN", "zpool/RVN:a b", "zpool/RVN:a speed=1"):
+            with self.assertRaises(hs.HiveSwitchError):
+                hs.parse_extra(bad)
+
+    def test_coins(self):
+        coins = hs.zpool_coins({"address": "RAddr", "currency": "RVN"}, self.STATUS, "Rig2")
+        self.assertEqual(sorted(coins), ["ZP-FIROPOW", "ZP-KAWPOW"])  # scrypt: no GPU miner
+        c = coins["ZP-KAWPOW"]
+        self.assertEqual(c["url"], "stratum+tcp://kawpow.eu.mine.zpool.ca:1325")  # default region eu
+        self.assertEqual((c["user"], c["pass"], c["miner"]), ("RAddr", "c=RVN,ID=Rig2", "srbminer"))
+        self.assertEqual(hs.zpool_coins({"address": "b"}, self.STATUS, "R")["ZP-KAWPOW"]["pass"], "c=BTC,ID=R")
+        only = hs.zpool_coins({"address": "x", "algos": ["firopow"]}, self.STATUS, "R")
+        self.assertEqual(list(only), ["ZP-FIROPOW"])
+
+    def test_revenue_units(self):
+        # BTC/day per mbtc_mh_factor MH/s, last 24 h estimate, minus the pool fee
+        rev = hs.zpool_revenue(self.STATUS["kawpow"], 181e6)
+        self.assertAlmostEqual(rev, 0.00008994 * 181 / 1000 * 0.99)
+        self.assertEqual(hs.zpool_revenue(self.STATUS["firopow"], 1e6), 0.0)
+        self.assertIsNone(hs.zpool_revenue({"estimate_last24h": "n/a"}, 1e6))
+
+
+class DaemonZpool(unittest.TestCase):
+    def setUp(self):
+        import json
+        import tempfile
+        self.tmp = tempfile.mkdtemp()
+        self.saved = (hs.DATA_DIR, hs.http_get_json, hs.has_nvidia, hs.gpu_signature)
+        hs.DATA_DIR = self.tmp
+        hs.has_nvidia = lambda: True
+        hs.gpu_signature = lambda: ""
+        self.zpool_up = True
+
+        def fake_get(url, timeout=20):
+            if "zpool" in url:
+                if not self.zpool_up:
+                    raise OSError("down")
+                return Zpool.STATUS
+            return {"coins": {"Pearl": {"tag": "PRL", "algorithm": "Pearl", "nethash": 1e18, "block_time": 60,
+                                        "block_reward": 10, "exchange_rate": 1e-6, "lagging": False}}}
+        hs.http_get_json = fake_get
+        cfg = os.path.join(self.tmp, "config.json")
+        with open(cfg, "w") as f:
+            json.dump({"flight_sheet": {"url": "stratum+ssl://prl-eu.kryptex.network:8048", "user": "krx/w",
+                                        "algo": "pearlhash"}, "extra": "zpool/RVN:RAddr",
+                       "meta": '{"custom": {"coin": "PRL"}}'}, f)
+        self.cfg = cfg
+
+    def tearDown(self):
+        hs.DATA_DIR, hs.http_get_json, hs.has_nvidia, hs.gpu_signature = self.saved
+
+    def test_zpool_coins_and_revenue(self):
+        d = hs.Daemon(self.cfg, 0)
+        self.assertEqual(sorted(d.coins), ["PRL", "ZP-FIROPOW", "ZP-KAWPOW"])
+        d.state["measured"]["ZP-KAWPOW"] = {"hs": 181e6, "n": d.MIN_SAMPLES, "t": 1e12, "oc": "stock"}
+        d.state["measured"]["PRL"] = {"hs": 505e12, "n": d.MIN_SAMPLES, "t": 1e12, "oc": "hive"}
+        revs = d.revenues()
+        self.assertAlmostEqual(revs["ZP-KAWPOW"], hs.zpool_revenue(Zpool.STATUS["kawpow"], 181e6))
+        self.assertIn("PRL", revs)
+
+    def test_zpool_down_at_start(self):
+        self.zpool_up = False
+        d = hs.Daemon(self.cfg, 0)
+        self.assertEqual(list(d.coins), ["PRL"])
+        self.zpool_up = True
+        d.revenues()  # retried at the next profitability check
+        self.assertIn("ZP-KAWPOW", d.coins)
+
+
+class OcTune(unittest.TestCase):
+    BASE = {"core_offset": "180", "core_lock": "1875", "mem_lock": "810", "pl": "280"}
+
+    def run_tuner(self, ceilings, flat_at=None):
+        """Simulated GPUs: hashrate proportional to the clock, a GPU error above its ceiling,
+        no gain above flat_at (power capped)."""
+        tu = hs.OcTuner(self.BASE, len(ceilings))
+        for _ in range(60):
+            bad = {i for i, c in enumerate(tu.cur) if c > ceilings[i]}
+            rates = [min(c, flat_at or c) * 1e8 for c in tu.cur]
+            action = tu.result(rates, bad, "GPU error" if bad else None)
+            if action != "next":
+                return tu, action
+        self.fail("no end")
+
+    def test_climbs_and_keeps_a_margin(self):
+        tu, action = self.run_tuner([1875, 1920, 1905, 1960])
+        self.assertEqual(action, "done")
+        self.assertEqual(tu.field, "core_lock")
+        # failure one step above the last stable value -> one step below it
+        self.assertEqual(tu.good, [1860, 1905, 1890, 1935])
+        self.assertEqual(hs.oc_line("pearlhash", tu.final_oc()),
+                         "oc pearlhash core=180 core_lock=1860,1905,1890,1935 mem_lock=810 pl=280")
+        self.assertEqual(tu.final_oc()["pl"], "280")  # power limit never changed
+
+    def test_no_gain_stops_without_margin(self):
+        tu, action = self.run_tuner([2100, 2100], flat_at=1905)
+        self.assertEqual(action, "done")
+        self.assertEqual(tu.good, [1905, 1905])
+        self.assertIn("no gain at 1920", tu.summary()[0])
+
+    def test_max_steps(self):
+        tu, action = self.run_tuner([3000])
+        self.assertEqual(tu.good, [1875 + 10 * 15])
+        self.assertEqual(action, "done")
+
+    def test_unstable_start_aborts(self):
+        tu = hs.OcTuner(self.BASE, 2)
+        self.assertEqual(tu.result([1.0, 1.0], {1}, "GPU error"), "abort")
+        self.assertIn("starting OC", tu.error)
+
+    def test_unattributed_failure_retried_once_then_blamed(self):
+        tu = hs.OcTuner(self.BASE, 2)
+        tu.result([1.0, 1.0])
+        self.assertEqual(tu.cur, [1890, 1890])
+        self.assertEqual(tu.result([None, None], (), "miner exited"), "next")
+        self.assertEqual(tu.cur, [1890, 1890])  # same step again
+        tu.result([None, None], (), "miner exited")
+        self.assertEqual(tu.good, [1860, 1860])
+        self.assertEqual(tu.phase, "validate")
+
+    def test_validation_failure_steps_down(self):
+        tu = hs.OcTuner(self.BASE, 1, max_steps=1)
+        tu.result([1.0])
+        tu.result([1.1])  # 1890 ok, max steps reached -> validate 1890
+        self.assertEqual(tu.phase, "validate")
+        self.assertEqual(tu.result([None], {0}, "GPU error"), "next")
+        self.assertEqual(tu.cur, [1875])
+        self.assertEqual(tu.result([1.0]), "done")
+
+    def test_core_offset_and_mem(self):
+        self.assertEqual(hs.OcTuner({"core_offset": "100", "mem_offset": "2000"}, 1).field, "core_offset")
+        tu = hs.OcTuner({"core_offset": "100", "mem_offset": "2000"}, 1, "mem")
+        self.assertEqual((tu.field, tu.step, tu.start), ("mem_offset", 100, [2000]))
+
+    def test_per_gpu_hashrate_and_xid_bus(self):
+        st = {"hs": [125.3e9, 126.4e9, 126.3e9, 126.8e9], "hs_units": "khs", "bus_numbers": [3, 4, 34, 35]}
+        self.assertEqual(hs.per_gpu_hashrate(st, [3, 4, 0x22, 0x23]), [125.3e12, 126.4e12, 126.3e12, 126.8e12])
+        self.assertEqual(hs.per_gpu_hashrate(dict(st, bus_numbers=[34, 35, 3, 4]), [3, 4, 34, 35])[0], 126.3e12)
+        self.assertEqual(hs.per_gpu_hashrate({"khs": 1}, [3]), [None])
+        self.assertEqual(hs.xid_bus("0000:22:00"), 0x22)
+
+    def test_request_needs_power_limit(self):
+        d = hs.Daemon.__new__(hs.Daemon)
+        d.coins = {"PRL": {"algo": "pearlhash"}}
+        d.tune, d.tune_request = None, None
+        with self.assertRaises(hs.HiveSwitchError):
+            d.request_tune("PRL", None)
+        with self.assertRaises(hs.HiveSwitchError):
+            d.request_tune("PRL", "900")
+        with self.assertRaises(hs.HiveSwitchError):
+            d.request_tune("XYZ", "280")
+        self.assertIn("pl 280 W", d.request_tune("prl", "280"))
+        self.assertEqual(d.tune_request, {"key": "PRL", "pl": 280, "what": "core", "step": None, "minutes": 3,
+                                          "validate": 30})
+        with self.assertRaises(hs.HiveSwitchError):
+            d.request_tune("PRL", "280")  # already queued
+
+    def test_step_and_minutes(self):
+        d = hs.Daemon.__new__(hs.Daemon)
+        d.coins = {"PRL": {"algo": "pearlhash"}}
+        d.tune, d.tune_request = None, None
+        for bad in ({"step": "0"}, {"step": "5"}, {"step": "20"}, {"minutes": "x"}, {"validate": "1"}):
+            with self.assertRaises(hs.HiveSwitchError):
+                d.request_tune("PRL", "280", **bad)
+        d.request_tune("PRL", "280", what="mem", step="10")  # memory: no 15 MHz rule
+        d.tune_request = None
+        d.request_tune("PRL", "280", step="30", minutes="5", validate="60")
+        self.assertEqual((d.tune_request["step"], d.tune_request["minutes"], d.tune_request["validate"]),
+                         (30, 5, 60))
+        tu = hs.OcTuner(self.BASE, 1, step=10)
+        tu.result([1.0])
+        self.assertEqual(tu.cur, [1885])
+
+    def test_report(self):
+        self.assertIn("No OC tuning yet", hs.tune_report(None))
+        self.assertIn("ended, nvidia-smi gives no GPU", hs.tune_report({"coin": "PRL", "t": 1, "error":
+                                                                         "nvidia-smi gives no GPU"}))
+        tu, _ = OcTune.run_tuner(self, [1875, 1920])
+        steps = [{"t": 1000, "phase": "base", "values": [1875, 1875], "hs": [125.3e12, 126.4e12], "w": [270, 271],
+                  "temp": [53, 58], "mhz": [1875, 1875], "event": None, "bad": []},
+                 {"t": 1300, "phase": "climb", "values": [1890, 1890], "hs": [None, 127.4e12], "w": [None, 275],
+                  "temp": [None, 59], "mhz": [None, 1890], "event": "GPU error", "bad": [0]}]
+        rec = {"coin": "PRL", "algo": "pearlhash", "started": 1000, "t": 5000, "minutes": 67, "pl": "280",
+               "field": tu.field, "step": 15, "step_minutes": 3, "validate_minutes": 30, "buses": [3, 0x22],
+               "start": tu.start, "final": tu.good, "first_hs": [125.3e12, 126.4e12], "best_hs": [124.3e12, 128.4e12],
+               "states": tu.state, "why": tu.why, "steps": steps, "line": hs.oc_line("pearlhash", tu.final_oc())}
+        text = hs.tune_report(rec)
+        self.assertIn("Put in Extra config: oc pearlhash core=180 core_lock=1860,1905 mem_lock=810 pl=280", text)
+        self.assertIn("GPU0  03:00  1875   1860", text)
+        self.assertIn("(-0.8 %), GPU error at 1890", text)
+        self.assertIn("22:00", text)
+        self.assertIn("climb - GPU error on GPU 0", text)
+        self.assertIn("  GPU0 1890 / ? MHz  no hashrate  ? W  ? C  <- failed", text)
+        self.assertIn("  GPU1 1890 / 1890 MHz  127.40 TH/s  275 W  59 C", text)
+
+    def test_cli_requires_pl(self):
+        self.assertEqual(hs.main(["--tune", "PRL"]), 2)
+
+
+class PoolShortcuts(unittest.TestCase):
+    FS = {"url": "stratum+ssl://prl-eu.kryptex.network:8048", "user": "krxABC/%WORKER_NAME%", "pass": "x",
+          "algo": "pearlhash"}
+
+    def setUp(self):
+        self.saved = hs.has_nvidia
+        hs.has_nvidia = lambda: True
+
+    def tearDown(self):
+        hs.has_nvidia = self.saved
+
+    def coins(self, text):
+        return hs.build_coins({"flight_sheet": self.FS, "meta_coin": "PRL", "extra": hs.parse_extra(text)}, "Rig2")
+
+    def test_new_kryptex_coins(self):
+        c = self.coins("QUAI; ERG; CFX; ETHW")
+        self.assertEqual(c["QUAI"]["url"], "stratum+tcp://quai-kawpow-eu.kryptex.network:7043")
+        self.assertEqual(c["QUAI"]["miner"], "rigel")
+        self.assertIn("stratum+tcp://quai-kawpow.kryptex.network:7043", c["QUAI"]["urls"])
+        self.assertIn("stratum+tcp://quai-kawpow-us.kryptex.network:7043", c["QUAI"]["urls"])
+        self.assertIn("--coin", hs.rigel_args(dict(c["QUAI"], extra_args=[]), 1))
+        self.assertEqual((c["ERG"]["algo"], c["CFX"]["algo"], c["ETHW"]["algo"]), ("autolykos2", "octopus", "ethash"))
+        self.assertEqual(c["CFX"]["miner"], "rigel")
+        self.assertEqual(c["ETHW"]["user"], "krxABC/Rig2")
+
+    def test_coin_wallet(self):
+        c = self.coins("ERG:krxOTHER core=100 mem=2000; kryptex/ETC:krxB/w2")
+        self.assertEqual(c["ERG"]["user"], "krxOTHER/Rig2")
+        self.assertEqual(c["ERG"]["oc"], {"core_offset": "100", "mem_offset": "2000"})
+        self.assertEqual(c["ETC"]["user"], "krxB/w2")
+        self.assertEqual(c["ETC"]["url"], "stratum+tcp://etc.kryptex.network:7033")
+
+    def test_errors(self):
+        # a space after ':' (seen on a rig) is tolerated
+        self.assertEqual(hs.parse_extra("zpool/RVN: RAddr")["zpool"], {"address": "RAddr", "currency": "RVN"})
+        self.assertEqual(self.coins("ERG: krxB core=100")["ERG"]["user"], "krxB/Rig2")
+        for bad in ("FOO:wallet", "herominers/ZANO:Zx", "ERG:krx extra", "kryptex/FOO", "zpool/RVN:",
+                    "ZPOOL/RVN: x=1", "RV.N", "a/b/c:x"):
+            with self.assertRaises(hs.HiveSwitchError):
+                hs.parse_extra(bad)
+
+
+class BenchSettings(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.mkdtemp()
+        self.saved = (hs.DATA_DIR, hs.Child, hs.ensure_miner, hs.hive_message, hs.gpu_signature, hs.time.time,
+                      hs.has_nvidia)
+        hs.DATA_DIR = self.tmp
+        hs.Child = FakeChild
+        hs.ensure_miner = lambda name: "/bin/true"
+        hs.hive_message = lambda *a: None
+        hs.gpu_signature = lambda: ""
+        hs.time.time = lambda: FakeChild.now
+        hs.has_nvidia = lambda: True
+        FakeChild.instances, FakeChild.now = [], 1000.0
+
+    def tearDown(self):
+        (hs.DATA_DIR, hs.Child, hs.ensure_miner, hs.hive_message, hs.gpu_signature, hs.time.time,
+         hs.has_nvidia) = self.saved
+
+    def daemon(self, extra):
+        import json
+        cfg = os.path.join(self.tmp, "config.json")
+        with open(cfg, "w") as f:
+            json.dump({"flight_sheet": {"url": "stratum+ssl://prl-eu.kryptex.network:8048", "user": "krx/w",
+                                        "algo": "pearlhash"}, "extra": extra,
+                       "meta": '{"custom": {"coin": "PRL"}}'}, f)
+        return hs.Daemon(cfg, 0)
+
+    def test_parse(self):
+        for line in ("autobench=on", "autobench on", "autobench", "switch autobench=on"):
+            self.assertEqual(hs.parse_extra(line)["switch"]["benchmark"], "on", line)
+        self.assertEqual(hs.parse_extra("autobench=off")["switch"]["benchmark"], "off")
+        for mode in ("new", "full", "off", "on"):
+            self.assertEqual(hs.parse_extra("autobench " + mode)["switch"]["benchmark"], mode)
+        with self.assertRaises(hs.HiveSwitchError):
+            hs.parse_extra("autobench sometimes")
+        # settings of older versions are ignored with a warning, the rest of the line still applies
+        with self.assertLogs(hs.log, "WARNING") as cm:
+            e = hs.parse_extra("ETC benchnow mem=2000; ERG:krxB benchnow; XEL; zpool/RVN:RAddr benchnow; "
+                               "switch devfee_test=on threshold=4")
+        self.assertIn("--bench COIN", cm.output[0])
+        self.assertEqual(e["coins"]["ETC"], {"oc": {"mem_offset": "2000"}})
+        self.assertEqual(e["coins"]["ERG"]["user"], "krxB/%WORKER_NAME%")
+        self.assertNotIn("benchnow", e["coins"]["ERG"])
+        self.assertEqual(e["zpool"], {"address": "RAddr", "currency": "RVN"})
+        self.assertEqual(e["switch"], {"threshold_pct": "4"})
+
+    def test_auto_new_by_default(self):
+        self.assertEqual(self.daemon("ETC").autobench, "new")
+        d = self.daemon("ETC; autobench off")
+        self.assertEqual(d.autobench, "off")
+        d.start("PRL", "test")
+        FakeChild.now += d.BENCH_AFTER_SEC + 1
+        d.maybe_bench(FakeChild.now)
+        self.assertIsNone(d.bench)
+        self.assertEqual(self.daemon("ETC; autobench=on").autobench, "on")
+        self.assertEqual(self.daemon("ETC; autobench full").autobench, "full")
+
+    def test_old_benchnow_queues_nothing(self):
+        self.assertEqual(self.daemon("ETC benchnow; XEL").bench_queue, [])
+
+    def test_bench_from_shell(self):
+        d = self.daemon("ETC; XEL")
+        self.assertEqual(d.request_bench("etc"), ["ETC"])
+        d.start("PRL", "test")
+        d.maybe_bench(FakeChild.now)  # right after the start, no 10 min wait
+        self.assertEqual(d.bench["key"], "ETC")
+        d.end_bench(300e6, None)
+        self.assertEqual(d.child.coin["key"], "PRL")
+
+
+class ProfitDisplay(unittest.TestCase):
+    RANK = {"t": 0, "btc_usd": 100000.0, "revs": {"PRL": 0.00013782, "RVN": 0.00000895, "ETC": 0.00000204},
+            "hashrates": {"PRL": 503.1e12, "RVN": 181.2e6, "ETC": 369.3e6}, "skipped": ["QUAI", "ZP-KAWPOW"]}
+
+    def test_lines(self):
+        lines = hs.ranking_lines(self.RANK, current="PRL")
+        self.assertEqual(lines[0], "#1 PRL 13.78$/day (0.00013782 BTC/day) Hash: 503.10 TH/s  <- mining")
+        self.assertEqual(lines[1], "#2 RVN 0.895$/day (-94%) (0.00000895 BTC/day) Hash: 181.20 MH/s")
+        self.assertTrue(lines[2].startswith("#3 ETC 0.204$/day (-99%)"))
+        self.assertIn("QUAI, ZP-KAWPOW", lines[3])
+
+    def test_lines_without_price(self):
+        lines = hs.ranking_lines(dict(self.RANK, btc_usd=None))
+        self.assertEqual(lines[1], "#2 RVN (-94%) (0.00000895 BTC/day) Hash: 181.20 MH/s")
+
+    def test_btc_price_sources(self):
+        saved = hs.http_get_json
+        try:
+            def first_down(url, timeout=20):
+                if "coinbase" in url:
+                    raise OSError("down")
+                return {"bitcoin": {"usd": 95432.1}}
+            hs.http_get_json = first_down
+            self.assertEqual(hs.fetch_btc_usd(), 95432.1)
+            hs.http_get_json = lambda url, timeout=20: {"data": {"base": "BTC", "currency": "USD",
+                                                                 "amount": "95000.5"}}
+            self.assertEqual(hs.fetch_btc_usd(), 95000.5)
+            hs.http_get_json = lambda url, timeout=20: (_ for _ in ()).throw(OSError("x"))
+            self.assertIsNone(hs.fetch_btc_usd())
+        finally:
+            hs.http_get_json = saved
+
+    def test_top_label_and_text(self):
+        d = hs.Daemon.__new__(hs.Daemon)
+        d.coins = {"PRL": {}, "RVN": {}, "ETC": {}}
+        d.child = None
+        d.ranking = None
+        d.state = {}
+        self.assertEqual(d.top_label(), "")
+        self.assertIn("no profitability check yet", d.profit_text())
+        d.ranking = dict(self.RANK)
+        self.assertEqual(d.top_label("PRL"), " 13.78$/d")
+        self.assertEqual(d.top_label("XEL"), " (top PRL 13.78$/d)")
+        d.ranking = dict(self.RANK, btc_usd=None)
+        self.assertEqual(d.top_label("PRL"), "")
+        self.assertEqual(d.top_label("XEL"), " (top PRL)")
+        d.ranking = dict(self.RANK)
+        text = d.profit_text()
+        self.assertIn("BTC 100000$", text)
+        self.assertIn("#2 RVN", text)
+        self.assertIn("dev fee (1 %) not deducted", text)
+
+    def test_fee_slot_line_shows_user_coin_label(self):
+        d = hs.Daemon.__new__(hs.Daemon)
+        d.coins = {"PRL": {}, "RVN": {}, "ETC": {}}
+        d.ranking = dict(self.RANK)
+        d.bench = None
+        d.fee_user_key = "PRL"
+        child = type("C", (), {"coin": {"key": "DEVFEE"}})()
+        self.assertEqual(d.activity(child) + d.top_label(d.shown_key(child)), "PRL 13.78$/d")
+
+
+class TopAnnounce(unittest.TestCase):
+    def setUp(self):
+        self.saved = hs.hive_message
+        self.msgs = []
+        hs.hive_message = lambda level, text: self.msgs.append(text)
+        d = hs.Daemon.__new__(hs.Daemon)
+        d.coins = {"PRL": {}, "RVN": {}, "ETC": {}}
+        d.state = {}
+        d.threshold = 5.0
+        self.d = d
+
+    def tearDown(self):
+        hs.hive_message = self.saved
+
+    def test_messages(self):
+        d = self.d
+        d.announce_top({"PRL": 1.0, "RVN": 0.5}, 10.0)
+        self.assertEqual(self.msgs, [])  # first check: silent
+        d.announce_top({"PRL": 1.0, "RVN": 1.03}, 10.0)
+        self.assertEqual(self.msgs, [])  # leads by less than the threshold
+        d.announce_top({"PRL": 1.0, "RVN": 1.2}, 10.0)
+        self.assertEqual(self.msgs, ["hiveswitch: top coin RVN 12.00$/day (was PRL 10.00$/day)"])
+        d.announce_top({"PRL": 1.0, "RVN": 1.2}, 10.0)
+        self.assertEqual(len(self.msgs), 1)  # unchanged: no repeat
+        d.announce_top({"ETC": 0.1, "PRL": 0.05}, None)
+        self.assertEqual(len(self.msgs), 1)  # RVN not ranked this round (re-measured): no false alarm
+        del d.coins["RVN"]  # RVN removed from the config
+        d.announce_top({"ETC": 0.1, "PRL": 0.05}, None)
+        self.assertEqual(self.msgs[-1], "hiveswitch: top coin ETC 0.10000000 BTC/day (was RVN)")
+
+
+class KryptexWorker(unittest.TestCase):
+    def test_worker_added_on_kryptex_only(self):
+        cfg = {"flight_sheet": {"url": "stratum+tcp://rvn.kryptex.network:7031", "user": "krxABC", "algo": "kawpow"},
+               "meta_coin": "RVN", "extra": hs.parse_extra(
+                   "PRL algo=pearlhash url=stratum+ssl://prl-eu.kryptex.network:8048 wallet=krxABC\n"
+                   "ETC wallet=krxABC/other\n"
+                   "FIRO firopow stratum+tcp://pool.woolypooly.com:3104 aFIROWALLET")}
+        c = hs.build_coins(cfg, "Rig2")
+        self.assertEqual(c["RVN"]["user"], "krxABC/Rig2")   # flight sheet coin too
+        self.assertEqual(c["PRL"]["user"], "krxABC/Rig2")
+        self.assertEqual(c["ETC"]["user"], "krxABC/other")  # worker given: kept
+        self.assertEqual(c["FIRO"]["user"], "aFIROWALLET")  # other pool: untouched
+
+
+class CoreLockRule(unittest.TestCase):
+    def test_core_500_and_more_is_a_lock(self):
+        cmd = hs.oc_commands({"core_offset": "1100", "mem_offset": "1600", "pl": "280"}, 4)
+        self.assertEqual(cmd, [["--setcoreoffset", "0", "--setcore", "1100", "--setmemoffset", "1600",
+                                "--setmem", "0", "--setpl", "280"]])
+        cmd = hs.oc_commands({"core_offset": "100"}, 1)[0]
+        self.assertEqual(cmd[:4], ["--setcoreoffset", "100", "--setcore", "0"])
+        # per GPU: only the cards with a value >= 500 are locked
+        cmds = hs.oc_commands({"core_offset": "1100 150"}, 2)
+        self.assertEqual(cmds[0][:6], ["-i", "0", "--setcoreoffset", "0", "--setcore", "1100"])
+        self.assertEqual(cmds[1][:6], ["-i", "1", "--setcoreoffset", "150", "--setcore", "0"])
+
+
+class OcSignature(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.mkdtemp()
+        self.saved = hs.NVIDIA_OC_CONF
+        hs.NVIDIA_OC_CONF = os.path.join(self.tmp, "nvidia-oc.conf")
+        with open(hs.NVIDIA_OC_CONF, "w") as f:
+            f.write('CLOCK="180"\nLCLOCK="1875"\nMEM=""\nLMEM="810"\nPLIMIT="280"\n')
+        d = hs.Daemon.__new__(hs.Daemon)
+        d.cfg = {"flight_sheet": {"algo": "pearlhash"}}
+        d.oc_by_algo = {"pearlhash": {"core_offset": "180", "core_lock": "1875", "mem_lock": "810", "pl": "280"},
+                        "etchash": {"core_offset": "1100", "mem_offset": "1600", "pl": "280"}}
+        d.coins = {"PRL": {"key": "PRL", "algo": "pearlhash"}, "ETC": {"key": "ETC", "algo": "etchash"}}
+        self.d = d
+
+    def tearDown(self):
+        hs.NVIDIA_OC_CONF = self.saved
+
+    def test_hive_measure_kept_when_values_equal(self):
+        self.assertTrue(self.d.oc_matches("hive", "PRL"))  # same values as the flight sheet
+        self.assertTrue(self.d.oc_matches(None, "PRL"))
+        self.d.oc_by_algo["pearlhash"]["core_lock"] = "1850"
+        self.assertFalse(self.d.oc_matches("hive", "PRL"))
+
+    def test_old_raw_signature_still_matches(self):
+        import json
+        raw = json.dumps({"core_offset": "1100", "mem_offset": "1600", "pl": "280"}, sort_keys=True)
+        self.assertTrue(self.d.oc_matches(raw, "ETC"))
+        self.assertFalse(self.d.oc_matches("stock", "ETC"))
+
+    def test_label_shows_lock(self):
+        self.assertEqual(hs.oc_label({"core_offset": "1100", "mem_offset": "1600", "pl": "280"}),
+                         "core_lock 1100, mem_offset 1600, pl 280")
+
+
+class GpuErrors(unittest.TestCase):
+    def test_xid_reported_once(self):
+        saved = (hs.gpu_xids, hs.hive_message)
+        msgs = []
+        try:
+            hs.hive_message = lambda level, text: msgs.append((level, text))
+            d = hs.Daemon.__new__(hs.Daemon)
+            d.xid_mark = 100.0
+            hs.gpu_xids = lambda: [(50.0, "0000:01:00", 79)]  # old error, before the start
+            d.check_gpu_errors("PRL")
+            self.assertEqual(msgs, [])
+            hs.gpu_xids = lambda: [(50.0, "0000:01:00", 79), (200.5, "0000:03:00", 109)]
+            d.check_gpu_errors("PRL")
+            self.assertEqual(msgs[0][0], "danger")
+            self.assertIn("Xid 109 on 03:00", msgs[0][1])
+            d.check_gpu_errors("PRL")
+            self.assertEqual(len(msgs), 1)  # not repeated
+        finally:
+            hs.gpu_xids, hs.hive_message = saved
+
+    def test_parse(self):
+        line = "[123456.789012] NVRM: Xid (PCI:0000:03:00): 109, pid=1, name=krig-miner, CTX SWITCH TIMEOUT"
+        self.assertEqual(hs.XID_RE.match(line).groups(), ("123456.789012", "0000:03:00", "109"))
+
+
+
+class TuneDaemon(unittest.TestCase):
+    """The daemon side of --tune with a fake miner: GPUs fail (Xid) above their ceiling."""
+    CEIL = [1875, 1920]
+
+    def setUp(self):
+        self.saved = {n: getattr(hs, n) for n in ("gpu_xids", "gpu_readings", "apply_oc", "Child", "gpu_buses",
+                                                   "ensure_miner", "hive_message", "save_json", "gpu_locks")}
+        self.applied, self.xids, self.msgs, self.clock = {}, [], [], [1000.0]
+        test = self
+
+        class FakeChild(object):
+            def __init__(self, coin, binary, port):
+                self.coin, self.started = coin, test.clock[0]
+                self.proc = type("P", (), {"returncode": None})()
+
+            def alive(self):
+                return True
+
+            def stop(self, timeout=15):
+                pass
+
+            def stats(self):
+                lock = [int(x) for x in hs.normalize_oc(test.applied)["core_lock"].split()]
+                lock += [lock[-1]] * (2 - len(lock))
+                hsr = [0 if lock[i] > test.CEIL[i] else lock[i] * 1e8 for i in range(2)]
+                return sum(hsr) / 1e3, {"hs": [h / 1e3 for h in hsr], "hs_units": "khs", "bus_numbers": [3, 34],
+                                        "ar": [10, 0]}
+
+        def apply_oc(oc, label):
+            test.applied = dict(oc)
+            lock = [int(x) for x in hs.normalize_oc(oc)["core_lock"].split()]
+            lock += [lock[-1]] * (2 - len(lock))
+            for i in range(2):
+                if lock[i] > test.CEIL[i]:
+                    test.xids.append((test.clock[0], "0000:%02x:00" % [3, 34][i], 109))
+            return True
+
+        hs.gpu_xids = lambda: list(self.xids)
+        hs.gpu_readings = lambda: [(270.0, 55, 1870), (265.0, 52, 1880)]
+        hs.apply_oc, hs.Child, hs.gpu_buses = apply_oc, FakeChild, lambda: [3, 34]
+        hs.ensure_miner = lambda name: "/bin/krig"
+        hs.hive_message = lambda level, text: self.msgs.append(text)
+        hs.save_json = lambda path, data: None
+        self.lost = []  # GPUs whose lock is lost once (read back as 1890)
+
+        def gpu_locks():
+            lock = [int(x) for x in hs.normalize_oc(test.applied)["core_lock"].split()]
+            lock += [lock[-1]] * (2 - len(lock))
+            out = [(1890 if i in test.lost else lock[i], 810) for i in range(2)]
+            return out
+
+        def apply_oc_relock(oc, label):
+            test.lost = []
+            return apply_oc(oc, label)
+
+        hs.gpu_locks = gpu_locks
+        hs.apply_oc = apply_oc_relock
+        d = hs.Daemon.__new__(hs.Daemon)
+        d.coins = {"PRL": {"key": "PRL", "algo": "pearlhash", "urls": ["stratum+ssl://prl"], "miner": "krig"}}
+        d.cfg = {"flight_sheet": {"algo": "pearlhash"}}
+        d.oc_by_algo = {"pearlhash": {"core_offset": "180", "core_lock": "1875", "mem_lock": "810", "pl": "280"}}
+        d.state, d.state_path, d.url_idx, d.api_port = {}, "x", {}, 40210
+        d.tune, d.tune_request, d.child, d.oc_current, d.xid_mark = None, None, None, None, 0
+        d.lock = __import__("threading").Lock()
+        d.starts = []
+        d.start = lambda key, reason, record=True: d.starts.append(key)
+        self.d = d
+
+    def tearDown(self):
+        for n, v in self.saved.items():
+            setattr(hs, n, v)
+
+    def test_full_run(self):
+        d = self.d
+        d.request_tune("PRL", "280", step="15", minutes="3", validate="30")
+        d.begin_tune(self.clock[0])
+        for _ in range(3000):
+            if not d.tune:
+                break
+            self.clock[0] += 5
+            d.tick_tune(self.clock[0])
+        self.assertIsNone(d.tune)
+        res = d.state["tune"]
+        self.assertEqual(res.get("error"), None)
+        self.assertEqual(res["final"], [1860, 1905])
+        self.assertEqual(res["line"], "oc pearlhash core=180 core_lock=1860,1905 mem_lock=810 pl=280")
+        self.assertEqual(d.starts, ["PRL"])
+        self.assertTrue(any("Put in Extra config" in m for m in self.msgs))
+        self.assertEqual(hs.normalize_oc(self.applied)["pl"], "280")
+        phases = [st["phase"] for st in res["steps"]]
+        self.assertEqual(phases[0], "base")
+        self.assertEqual(phases[-1], "validate")
+        self.assertTrue(any(st["event"] == "GPU error" for st in res["steps"]))
+        text = hs.tune_report(res)
+        self.assertIn("Status: done", text)
+        self.assertIn("270 W  55 C", text)
+        self.assertIn("not measured", text)  # other GPU when a round is cut short by a GPU error
+
+    def test_lost_lock_is_set_again(self):
+        d = self.d
+        d.request_tune("PRL", "280")
+        d.begin_tune(self.clock[0])
+        self.lost = [1]
+        with self.assertLogs(hs.log, "WARNING") as cm:
+            locks = d.tune_check_locks("test")
+        self.assertIn("GPU1 1890", cm.output[0])
+        self.assertEqual(locks, [1875, 1875])
+        self.assertEqual(d.tune["round"]["relocked"], [1])
+        d.tune["round"]["samples"] = [[1.8e11], [1.8e11]]
+        d.tune_round_done(self.clock[0], set(), None, restart=False)
+        st = d.tune["steps"][-1]
+        self.assertEqual(st["relocked"], [1])
+        self.assertIn("lock lost, set again", hs.tune_report(dict(d.tune_record(), steps=[st])))
+
+    def test_lock_parse(self):
+        saved = hs.subprocess.run, hs.shutil.which
+        out = "HiveOS NVtool 1.8.8\n0;1875;810;\n1;1860;810;\n2;;810;\n"
+        hs.shutil.which = lambda n: "/bin/nvtool"
+        hs.subprocess.run = lambda *a, **k: type("R", (), {"stdout": out})()
+        try:
+            self.assertEqual(self.saved["gpu_locks"](), [(1875, 810), (1860, 810), (None, 810)])
+        finally:
+            hs.subprocess.run, hs.shutil.which = saved
+
+    def test_stop(self):
+        d = self.d
+        d.request_tune("PRL", "280")
+        d.begin_tune(self.clock[0])
+        self.assertIn("stopping", d.stop_tune())
+        d.tick_tune(self.clock[0] + 5)
+        self.assertIsNone(d.tune)
+        res = d.state["tune"]
+        self.assertEqual(res["error"], "stopped")
+        self.assertIsNone(d.oc_current)  # config OC applied again at the restart
+        self.assertNotIn("final", res)
+        self.assertEqual(res["last"], [1875, 1875])
+        self.assertIn("last tried 1875", res["summary"][0])
+        text = hs.tune_report(res)
+        self.assertIn("start  last", text)
+        self.assertIn("no OC to keep", text)
+
+    def test_failed_report_shows_last_tried(self):
+        # old record (before "last"): the column still shows something
+        old = {"coin": "PRL", "start": [1875], "final": [1845], "error": "x", "buses": [3]}
+        self.assertIn("1845", hs.tune_report(old))
+        new = dict(old, last=[1860])
+        del new["final"]
+        self.assertIn("1875   1860", hs.tune_report(new))
+
+
+class ProfitHistory(unittest.TestCase):
+    def daemon(self):
+        d = hs.Daemon.__new__(hs.Daemon)
+        d.state, d.child, d.coins, d.ranking = {}, None, {"PRL": {}, "XEL": {}}, None
+        d.hashrate = lambda k: 5.05e14
+        return d
+
+    def test_one_point_per_hour_kept_7_days(self):
+        d = self.daemon()
+        t0 = 1796000000 // 3600 * 3600
+        for h in range(9 * 24):
+            for m in (0, 30):  # two checks per hour: only the first is kept
+                d.record_profit(t0 + h * 3600 + m * 60, {"PRL": 1.3e-4 + h * 1e-8, "XEL": 2e-5}, 60000.0, "PRL")
+        hist = d.state["profit_hist"]
+        self.assertEqual(len(hist), 7 * 24 + 1)
+        self.assertEqual(hist[-1]["btc"]["PRL"], round(1.3e-4 + (9 * 24 - 1) * 1e-8, 10))
+        self.assertEqual(hist[-1]["mining"], "PRL")
+        self.assertEqual(hist[-1]["usd"], 60000)
+        self.assertEqual(hist[-1]["hs"], 505000000000000)
+        d.state["current"] = "PRL"  # startup check, miner not running yet
+        d.record_profit(t0 + 9 * 24 * 3600, {"PRL": 1.3e-4}, 60000.0, None)
+        self.assertEqual(d.state["profit_hist"][-1]["mining"], "PRL")
+
+    def test_history_text(self):
+        d = self.daemon()
+        t0 = 1796000000 // 86400 * 86400 + 12 * 3600
+        d.record_profit(t0 - 86400, {"PRL": 1.4e-4, "XEL": 2e-5}, 60000.0, "PRL")
+        d.record_profit(t0, {"PRL": 1.3e-4, "XEL": 2e-5}, 60000.0, "XEL")
+        text = d.history_text("prl")
+        self.assertIn("PRL profitability, day averages", text)
+        self.assertIn("8.40$/day", text)
+        self.assertIn("-7.1 % vs day before", text)
+        self.assertIn("Every hour, last 48 h:", text)
+        self.assertIn("(mining XEL)", text)
+        self.assertIn("No history for ETC", d.history_text("ETC"))
+        d.ranking = {"t": t0, "revs": {"PRL": 1.3e-4, "XEL": 2e-5}, "btc_usd": 60000.0, "hashrates": {}}
+        prof = d.profit_text()
+        self.assertIn("PRL profitability, day averages", prof)
+        self.assertIn("--history PRL", prof)
+        self.assertNotIn("Every hour, last 48 h", prof)
+
+
+class NewCoins(unittest.TestCase):
+    WTM = {"Pearl": {"tag": "PRL", "algorithm": "Pearl", "btc_revenue": "0.00005246"},
+           "Quantus": {"tag": "QUANTUS", "algorithm": "QPoW", "btc_revenue": "0.00002686"},
+           "EPIC-ProgPow": {"tag": "EPIC", "algorithm": "ProgPow", "btc_revenue": "0.0000222", "lagging": True},
+           "Aeternity": {"tag": "AE", "algorithm": "CuckooCycle", "btc_revenue": "0.00001"},
+           "Ravencoin": {"tag": "RVN", "algorithm": "KawPow", "btc_revenue": "0.000009"},
+           "Tiny": {"tag": "TINY", "algorithm": "KawPow", "btc_revenue": "0.0000000001"}}
+
+    def setUp(self):
+        self.saved = hs.hive_message, hs.has_nvidia
+        self.msgs = []
+        hs.hive_message = lambda level, text: self.msgs.append(text)
+        hs.has_nvidia = lambda: True
+        d = hs.Daemon.__new__(hs.Daemon)
+        d.state, d.child, d.ranking = {}, None, None
+        d.coins = {"PRL": {"algo": "pearlhash"}, "RVN": {"algo": "kawpow"}}
+        d.wtm, d.wtm_configured = dict(self.WTM), {"Pearl"}  # RVN: no hashrate yet, still configured
+        d.NEW_COIN_TOP = 5
+        self.d = d
+
+    def tearDown(self):
+        hs.hive_message, hs.has_nvidia = self.saved
+
+    def test_top_unknown(self):
+        rows = self.d.new_coins()
+        self.assertEqual([(r[0], r[1], r[3]) for r in rows],
+                         [(2, "Quantus", "quantus"), (3, "EPIC-ProgPow", "progpow_epic"), (4, "Aeternity", None)])
+        self.assertEqual(self.d.new_coin_line(rows[1]), "#3 EPIC (progpow_epic with srbminer), data lagging")
+        self.assertEqual(self.d.new_coin_line(rows[2]), "#4 AE (no supported miner)")
+
+    def test_announced_once_then_after_30_days(self):
+        d, now = self.d, 1796000000.0
+        d.announce_new_coins(now)
+        self.assertEqual(len(self.msgs), 1)
+        self.assertIn("#2 QUANTUS (quantus with srbminer)", self.msgs[0])
+        self.assertNotIn("AE", self.msgs[0])  # no miner for it: not announced
+        d.announce_new_coins(now + 3600)
+        self.assertEqual(len(self.msgs), 1)
+        d.announce_new_coins(now + d.NEW_COIN_REMIND_SEC)
+        self.assertEqual(len(self.msgs), 2)
+
+    def test_profit_text_lists_them(self):
+        d = self.d
+        d.ranking = {"t": 0, "revs": {"PRL": 1e-4}, "btc_usd": 60000.0, "hashrates": {}}
+        text = d.profit_text()
+        self.assertIn("WhatToMine top 5 (its reference rig), not in your config:", text)
+        self.assertIn("#2 QUANTUS", text)
+
+
+class NetProfit(unittest.TestCase):
+    def test_shares_window(self):
+        m = {}
+        hs.add_shares(m, 20, 1)
+        self.assertEqual(hs.reject_ratio(m), 0.0)  # under 30 shares: not used yet
+        hs.add_shares(m, 75, 4)
+        self.assertAlmostEqual(hs.reject_ratio(m), 0.05)
+        hs.add_shares(m, 5000, 0)  # window: old shares scaled down, recent ones weigh more
+        self.assertAlmostEqual(m["acc"] + m["rej"], hs.REJECT_WINDOW, places=1)
+        self.assertLess(hs.reject_ratio(m), 0.005)
+        self.assertEqual(hs.reject_ratio(None), 0.0)
+
+    def test_power_cost(self):
+        # 1000 W, 24 h, 0.15 $/kWh = 3.60 $/day; at 60000 $/BTC
+        self.assertAlmostEqual(hs.power_cost_btc(1000, 0.15, 60000.0), 3.6 / 60000.0)
+
+    def test_decide_negative_profit(self):
+        st = {}
+        t, why = hs.decide("A", {"A": -1e-5, "B": -0.98e-5}, st, 0, 5, 30, 60)
+        self.assertIsNone(t)  # +2 %, under the 5 % threshold
+        self.assertIn("+2.0%", why)
+        t, why = hs.decide("A", {"A": -1e-5, "B": 1e-5}, st, 0, 5, 30, 60)
+        self.assertIn("+200.0%", why)
+
+    def test_config(self):
+        self.assertEqual(hs.parse_simple_config("power_cost=0.15")["switch"], {"power_cost": "0.15"})
+        self.assertEqual(hs.parse_simple_config("switch power_cost=0,18")["switch"], {"power_cost": "0,18"})
+
+    def daemon(self, cost=0.15):
+        d = hs.Daemon.__new__(hs.Daemon)
+        d.state = {"measured": {"PRL": {"hs": 5e14, "n": 30, "acc": 95, "rej": 5, "w": 1000.0},
+                                "RVN": {"hs": 1.8e8}}}
+        d.power_cost, d.child, d.share_mark = cost, None, None
+        d.oc_matches = lambda stored, key: True
+        d.btc_price = lambda: 60000.0
+        return d
+
+    def test_net_revenues(self):
+        d = self.daemon()
+        out = d.net_revenues({"PRL": 2e-4, "RVN": 1e-4})
+        cost = 3.6 / 60000.0
+        self.assertAlmostEqual(out["PRL"], 2e-4 * 0.95 - cost)
+        self.assertAlmostEqual(out["RVN"], 1e-4 - cost)  # no power measured: average of the others
+        self.assertTrue(d.rev_detail["RVN"]["w_est"])
+        lines = hs.ranking_lines({"revs": out, "btc_usd": 60000.0, "detail": d.rev_detail}, "PRL")
+        self.assertIn(", rejected 5.0 %, 1000 W (-3.60$)  <- mining", lines[0])
+        self.assertIn(", ~1000 W (-3.60$)", lines[1])
+        d.btc_price = lambda: None  # no price: only the rejected shares
+        self.assertAlmostEqual(d.net_revenues({"PRL": 2e-4})["PRL"], 2e-4 * 0.95)
+        d = self.daemon(cost=0)
+        self.assertAlmostEqual(d.net_revenues({"PRL": 2e-4})["PRL"], 2e-4 * 0.95)
+
+    def test_sample_counts_shares_and_power(self):
+        saved = (hs.time.time, hs.gpu_readings)
+        try:
+            hs.time.time = lambda: 10000.0
+            hs.gpu_readings = lambda: [(250.0, 60, 1875), (260.0, 61, 1875)]
+            d = self.daemon()
+            d.WARMUP_SEC, d.tune, d.coins = 0, None, {"PRL": {}}
+            d.oc_sig = lambda key: "hive"
+            ch = FakeChild({"key": "PRL"}, None, 0)
+            ch.started, ch.khs, d.child = 0, 5e11, ch
+            m = d.state["measured"]["PRL"]
+            ch.acc = 100
+            d.sample()  # first sample: only marks the counters
+            self.assertEqual((m["acc"], m["rej"]), (95, 5))
+            self.assertEqual(m["w"], 0.9 * 1000 + 0.1 * 510)
+            ch.acc = 140
+            d.sample()
+            self.assertEqual(m["acc"], 135)
+            ch.acc = 3  # miner restarted: counters back to 0, nothing counted
+            d.sample()
+            self.assertEqual(m["acc"], 135)
+        finally:
+            hs.time.time, hs.gpu_readings = saved
+
+
+
+class BenchNotice(unittest.TestCase):
+    def test_message_after_the_next_check(self):
+        sent = []
+        saved = hs.hive_message
+        try:
+            hs.hive_message = lambda kind, text: sent.append(text)
+            d = hs.Daemon.__new__(hs.Daemon)
+            d.coins = {"PRL": {}, "QUANTUS": {}, "ZANO": {}}
+            d.state = {"measured": {"QUANTUS": {"hs": 4.17e8, "w": 1052.4}, "ZANO": {"hs": 1.9e8}},
+                       "bench_notify": ["QUANTUS", "ZANO"]}
+            d.hashrate = lambda k: None
+            d.announce_benches({"PRL": 1.32e-4, "QUANTUS": 1.0e-4}, 60000.0)
+            self.assertEqual(sent[0], "hiveswitch: benchmark QUANTUS = 417.00 MH/s, 1052 W, 6.00$/day, "
+                                      "#2 of 2 (top PRL 7.92$/day)")
+            self.assertEqual(sent[1], "hiveswitch: benchmark ZANO = 190.00 MH/s, no profitability data yet")
+            self.assertNotIn("bench_notify", d.state)
+            d.state["bench_notify"] = ["QUANTUS"]
+            d.announce_benches({"PRL": 1.32e-4, "QUANTUS": 2.0e-4}, None)
+            self.assertEqual(sent[2], "hiveswitch: benchmark QUANTUS = 417.00 MH/s, 1052 W, "
+                                      "0.00020000 BTC/day, #1 of 2")
+        finally:
+            hs.hive_message = saved
+
+
+class BareTicker(unittest.TestCase):
+    def test_unknown_ticker_alone_is_skipped(self):
+        cfg = {"flight_sheet": {"url": "stratum+ssl://prl-eu.kryptex.network:8048", "user": "krx1/w",
+                                "algo": "pearlhash"}, "meta_coin": "PRL",
+               "extra": hs.parse_simple_config("RVN; QUANTUS; PRL fee=1; oc quantus core=150")}
+        coins = hs.build_coins(cfg, "w")
+        self.assertEqual(sorted(coins), ["PRL", "RVN"])  # QUANTUS would have mined PRL under its name
+        self.assertEqual(coins["PRL"]["pool_fee_pct"], 1.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

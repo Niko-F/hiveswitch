@@ -1,0 +1,421 @@
+# hiveswitch
+
+Profit-switching **custom miner for HiveOS**. You add it to a flight sheet like
+any miner; it runs the real miners (KRig, …) itself, mines the most profitable
+of your coins, and shows the usual stats in HiveOS.
+
+- **No HiveOS API token** — works on free farms (HiveOS blocks API keys on them).
+- One Python file + the 4 HiveOS hook scripts, standard library only (stock HiveOS Python 3.10).
+- Profit = your hashrate × WhatToMine network data − pool fee − rejected shares − electricity (optional), compared in BTC and shown in $/day.
+- Anti-flapping: switch only if the best coin leads by `threshold_pct` for `confirm_minutes`, never before `min_hold_minutes`.
+- **Benchmarks**: measure your rig's hashrate on a coin from the shell (`--bench COIN`), or automatically (`autobench`, `new` by default), so a coin is ready the day it becomes profitable.
+- Learns your real hashrate per coin while mining; restarts crashed miners, and the miner
+  at once after an NVIDIA GPU error (`Xid`).
+- **OC per algorithm** (NVIDIA): applies your OC when it mines another algo than the flight sheet's.
+- **Pool failover**: switches to a backup pool when the pool stops working, and goes back later.
+- **Auto-update**: install once with a fixed URL, new releases are installed automatically.
+- **Automatic OC tuning** per GPU, profitability history, and a set of [commands](#commands)
+  to see what it does.
+- 1 % [developer fee](#developer-fee) to support the project.
+
+> Status: 1.0 — mining daily on a HiveOS rig with 4× RTX 3080 (KRig, SRBMiner-MULTI, Rigel).
+
+## Supported miners and algorithms
+
+| Miner | Algorithms (`algo` value) | Miner fee |
+|---|---|---|
+| [KRig](https://github.com/kryptex/krig-miner) 1.8.2 | `pearlhash` | 0% |
+| [SRBMiner-MULTI](https://github.com/doktor83/SRBMiner-Multi) 3.9.2 | `kawpow`, `xelishashv3`, `progpow_epic`, `progpow_zano`, `evrprogpow`, `firopow`, `meowpow`, `autolykos2`, `etchash`, `ethash`, `fishhash`, `qhash`, `heavyhash`, `blake3_decred`, `phihash`, `oggpow`, `verthash`, `xhash`, `sha256d_csd`, `cryptonight_gpu`, `quantus`, `noid` (+ `pearlhash` if forced) | 0–3% depending on algo |
+| [Rigel](https://github.com/rigelminer/rigel) 1.23.2 (NVIDIA only) | `alephium`, `abelian`, `autolykos2`, `etchash`, `ethash`, `fishhash`, `karlsenhashv2`, `kawpow` (RVN, QUAI, XNA), `nexapow`, `octopus`, `progpowz`, `sha256ton`, `sha3x`, `sha512256d`, `xelishashv3` | 0.7–2% depending on algo |
+| [lolMiner](https://github.com/Lolliedieb/lolMiner-releases) 1.98a | `alephium`, `autolykos2`, `etchash`, `ethash`, `fishhash`, `zelhash` (FLUX), `karlsenhashv2`, `nexapow`, `octopus`, `pyrinhashv2`, `sha512256d` (RXD), `ubqhash`, `sha3x`, `ethashb3` | 0.7–2% depending on algo |
+
+When several miners support an algo, the first one in this table is used (Rigel is
+skipped on rigs without NVIDIA GPUs); add `miner=lolminer` (or `rigel`, `srbminer`) to a
+coin line to choose. Miners are downloaded from their official GitHub releases on first use
+(archive hash checked when pinned) into `/hive/miners/custom/hiveswitch-data/miners/`.
+
+## Flight sheet
+
+Miner: **Custom** → *Setup miner config*:
+
+| Field | Value |
+|---|---|
+| Miner name | `hiveswitch` |
+| Installation URL | `https://github.com/Niko-F/hiveswitch/releases/latest/download/hiveswitch.tar.gz` |
+| Hash algorithm | `pearlhash` (algo of the default coin) |
+| Wallet and worker template | your wallet / account, e.g. `krxXXXX/%WORKER_NAME%` |
+| Pool URL | e.g. `stratum+ssl://prl-eu.kryptex.network:8048` |
+| Extra config arguments | *empty* (single coin) or the settings below |
+
+With an empty *Extra config*, hiveswitch simply mines the flight sheet's coin.
+To switch between coins, write the **other** coins in *Extra config arguments*,
+one setting per line (or separated by `;`). The flight sheet's coin is always included.
+
+```
+RVN  fee=1 core=100 mem=2000 pl=280
+ERG:krxOTHERACCOUNT
+zpool/RVN:RYOUR_RVN_ADDRESS
+FIRO firopow stratum+tcp://pool.woolypooly.com:3104 YOUR_FIRO_WALLET.%WORKER_NAME% fee=0.9 mem=2000
+```
+
+A fuller example, for a flight sheet mining PRL on Kryptex with the account `krxXXXX`
+(the OC values are only examples: use the ones of your cards):
+
+```
+# other Kryptex coins, same account (ticker alone)
+RVN fee=1
+XEL fee=1
+ERG fee=1
+# a coin on another pool, with its own wallet
+FIRO firopow stratum+tcp://pool.woolypooly.com:3104 YOUR_FIRO_WALLET.%WORKER_NAME% fee=0.9
+
+# OC per algorithm (one value per GPU where they differ)
+oc pearlhash core=180 core_lock=1875,1875,1860,1890 mem_lock=810 pl=280
+oc kawpow core=100 mem=2000 pl=300
+oc xelishashv3 core=150 mem=1000 pl=260
+oc autolykos2 core_lock=1100 mem=2400 pl=220
+oc firopow core=100 mem=2000 pl=280
+
+# switch only for a 5 % lead held 30 min, stay at least 1 h on a coin
+switch threshold=5 confirm=30 hold=60
+
+# electricity price in $/kWh, deducted from each coin's profit
+power_cost=0.15
+```
+
+Here RVN mines KawPow with the `oc kawpow` OC and FIRO uses the `oc firopow` line. PRL, the
+flight sheet's coin, needs no line of its own. Benchmark the new coins once from the shell
+(`--bench ERG`, see [Benchmarks](#benchmarks)) so they can be compared.
+
+### Coins
+
+One line per coin: `TICKER algo pool-URL wallet [password] [options]`. hiveswitch
+recognises the algo and the URL, so their order does not matter; spaces between
+columns are free.
+
+- `%WORKER_NAME%` is replaced by the rig name.
+- Shortcut for Kryptex coins (`RVN`, `ETC`, `XEL`, `NEXA`, `ALPH`, `QUAI`, `ERG`, `CFX`, `ETHW`):
+  the algo and pool can be left out. With a Kryptex account (`krx...`) in the flight sheet the
+  ticker alone is enough (`RVN fee=1 core=100 mem=2000 pl=300`); `ERG:krxOTHER` (or
+  `kryptex/ERG:krxOTHER`) uses another account. Any other ticker alone is skipped with a
+  warning in the log: it needs its algo, pool URL and wallet.
+- On Kryptex pools, a bare account (`krxXXXX`, in the flight sheet or Extra config) gets
+  `/<rig name>` added, so the pool shows each rig. Other pools: write the worker yourself
+  (`WALLET.%WORKER_NAME%`), their formats differ.
+- The flight sheet's coin takes its algo, pool and wallet from the flight sheet: list it
+  only to set options, e.g. `PRL fee=1`.
+
+Coin options: OC `core=` (offset), `core_lock=`, `mem=` (offset), `mem_lock=`, `pl=`
+(see [Overclocking](#overclocking-per-algorithm-nvidia)), `fee=1` (pool fee %, used to compare coins), `hashrate=120MH` (start value,
+the benchmark measures it), `backup=URL1,URL2` (backup pools), `wtm=Name` (WhatToMine coin
+name if the ticker is ambiguous), `miner=srbminer`, `args="--extra miner args"`, `pass=x`.
+
+### Other settings
+
+- `oc ALGO core=100 mem=2000 pl=300` — OC for every coin of an algo, instead of on each coin line.
+- `switch threshold=5 confirm=30 hold=60` — switch only if the best coin leads by
+  `threshold` % for `confirm` minutes, and never before `hold` minutes on a coin.
+  Also `force=RVN` (always mine this coin, to test it).
+- `power_cost=0.15` — electricity price in $/kWh: the GPUs' draw on each coin is deducted from
+  its profit (see [Profit ranking](#profit-ranking)). Not set: electricity is not deducted.
+- `autobench off|new|on|full` — automatic benchmarks, from none to the most precise
+  (`new` by default, see [Benchmarks](#benchmarks)).
+- `zpool/RVN:YOUR_RVN_ADDRESS [region=eu|na|sea|jp] [algos=kawpow,firopow]` — add every algo of
+  [zpool.ca](https://www.zpool.ca) that hiveswitch can mine, paid in RVN (or `zpool/BTC:`,
+  `zpool/LTC:`, ...; see below).
+- `auto_update off` — stay on the installed version.
+- `#` starts a comment.
+
+Coins whose WhatToMine data is flagged *lagging* (stale) are skipped until it recovers.
+
+<details><summary>JSON form (also accepted)</summary>
+
+If *Extra config* starts with `{`, it is read as JSON:
+
+```json
+{"coins": {"PRL": {"pool_fee_pct": 1},
+           "EPIC": {"algo": "progpow_epic", "url": "stratum+tcp://epic.example-pool.com:4000",
+                    "user": "YOUR_EPIC_WALLET.%WORKER_NAME%", "backup_urls": [], "extra_args": []}},
+ "oc": {"kawpow": {"core_offset": 100, "mem_offset": 2000, "pl": 300}},
+ "switch": {"threshold_pct": 5, "confirm_minutes": 30, "min_hold_minutes": 60},
+ "auto_update": true}
+```
+</details>
+
+## zpool: many algos, one payout address
+
+[zpool.ca](https://www.zpool.ca) mines the most profitable coin of each algorithm and pays
+in the currency you choose, with no account: the payout address is the username. BTC, LTC,
+DASH, DGB, FLUX and RVN are guaranteed payouts (BTC daily above 0.00075; others every 4 h above
+0.05); mining KawPow paid in RVN is credited 1:1 (zpool "Direct Earn"). Pool fee: 1 %.
+One line in *Extra config* adds all its algos that a supported miner can mine:
+
+```
+zpool/RVN:RYOUR_RVN_ADDRESS
+```
+
+- Each algo becomes a coin named `ZP-<ALGO>` (`ZP-KAWPOW`, `ZP-FIROPOW`, ...), benchmarked and
+  compared with your other coins like any coin.
+- Profitability comes from zpool's own estimate (`/api/status`, last 24 h, minus its fee),
+  not from WhatToMine.
+- `region=` (default `eu`) and `algos=` (limit the list); `oc ALGO ...` lines apply as usual.
+
+## Overclocking per algorithm (NVIDIA)
+
+HiveOS only applies the OC of the flight sheet's algo: it does not know that
+hiveswitch mines another one. A memory-heavy algo like KawPow on a Pearl OC
+(memory locked at 810 MHz) runs about 15 times slower.
+
+Give the OC on the coin's line, with the same values as in the HiveOS overclocking form
+(`RVN kawpow ... core=100 mem=2000 pl=300`), or once for every coin of an algo:
+
+```
+oc kawpow core=100 mem=2000 pl=300
+```
+
+Fields: `core` (offset), `core_lock`, `mem` (offset), `mem_lock` (MHz), `pl` (W).
+As in HiveOS, a `core` value of 500 or more is a locked clock (`core=1100` = `core_lock=1100`),
+so the values of a HiveOS OC template can be copied as they are.
+One value for all GPUs, or one per GPU separated by commas (`core=100,0,150`), like in
+HiveOS. A missing field goes back to the driver default (no offset, no lock,
+default power limit).
+
+- hiveswitch applies it with HiveOS `nvtool` just before starting the miner, and
+  puts the flight sheet's OC (`/hive-config/nvidia-oc.conf`) back for the flight sheet's
+  algo (and the dev fee slot) and when the miner stops.
+- Another algo without an `oc` line runs at stock clocks (no offset, no lock) with the
+  flight sheet's power limit: the flight sheet's OC is tuned for its own algo.
+- A coin's own OC (on its line) wins over its algo's `oc` line.
+- Measured hashrates are tied to the applied OC values: change an algo's OC and the old
+  measurements of its coins are ignored until they are benchmarked again (`--bench COIN`, or
+  `autobench on`). Moving the flight sheet OC into an `oc` line with the same values keeps them.
+- If the miner stops hashing after an NVIDIA driver error (`Xid` in `dmesg`, typically a too
+  high core clock), hiveswitch says so in the log and in a HiveOS message and restarts the
+  miner at once on the same pool (a GPU error is not a pool failure). Lower the OC of that
+  algo; reboot the rig if the hashrate does not come back.
+- HiveOS applies its own OC at once whenever you change it in the flight sheet; when the
+  running coin uses an `oc` line, hiveswitch puts that OC back within seconds. To try OC
+  values for such a coin, change its `oc` line, not the flight sheet.
+
+### Automatic OC tuning
+
+hiveswitch can look for the highest stable clock of each GPU for one coin's algo, while
+mining that coin on your pool. In Hive shell:
+
+```
+python3 /hive/miners/custom/hiveswitch/hiveswitch.py --tune PRL --pl 280
+```
+
+- `--pl` (W) is required: the power limit used during the whole tuning, never raised.
+- It starts from the OC the coin uses now (its `oc` line, or the flight sheet OC) and raises
+  the core clock of every GPU by 15 MHz per step (the locked clock if there is one, else the
+  offset). `--what mem` tunes the memory clock instead (25 MHz on a lock, 100 on an offset).
+- `--step` (MHz) sets the step (on the core a multiple of 15: NVIDIA core clocks move by
+  15 MHz), `--minutes` the measure time of each step (default 3, plus 1 min to settle),
+  `--validate` the final run in minutes (default 30). For example
+  `--tune PRL --pl 280 --step 30 --minutes 5 --validate 60`.
+- A GPU stops climbing when it fails (NVIDIA driver error `Xid`, no hashrate), when its
+  hashrate no longer rises (power or temperature limit), or after 10 steps. After a failure
+  it keeps **one step below** its last stable clock, as a safety margin.
+- The final values then run for the validation time. A GPU failing there goes one more step down.
+- Expect GPU errors during tuning: that is how the limit is found. The miner is restarted
+  after each one. If the hashrate does not come back after a GPU error, tuning stops and asks
+  for a reboot.
+- The locked clocks are read back (nvtool) after each change and every 2 min; a GPU that lost
+  its lock gets it again, and the log and the report say so.
+- At the end, the log and a HiveOS message give the line to put in Extra config, one value
+  per GPU, for example `oc pearlhash core=180 core_lock=1890,1905,1875,1920 mem_lock=810 pl=280`.
+  hiveswitch does not change your config itself.
+- No coin switch, benchmark or dev fee slot during tuning (the fee slot comes after).
+- Follow it with `--tune-status`, stop it with `--tune-stop`: the OC of your config is put back.
+- `--tune-status` prints the full report, during and after the tuning (kept until the next
+  one, across restarts): settings, start and final clock and hashrate of each GPU with the
+  reason it stopped, and every step with the clock set and the real clock, hashrate, power and
+  temperature of each GPU, and the GPU errors. Also `curl -s 127.0.0.1:40210/tune/report`
+  (text) or `/tune` (JSON).
+
+## Benchmarks
+
+A benchmark mines a coin **on your own pool and wallet** (nothing is lost), waits until
+the hashrate is stable (at least 45 s and a steady minute, at most 4 min: DAG algos take
+longer), measures it for 3 min (median), then goes back to the previous coin. About 5 min
+in all. When it ends, a HiveOS message gives the result with the profit at the check that
+follows: `hiveswitch: benchmark QUANTUS = 417.00 MH/s, 1052 W, 6.00$/day, #2 of 9 (top PRL
+7.92$/day)` (a failure is reported too). The coin being mined is also measured
+continuously while it runs. A coin with no hashrate (measured or `hashrate=`) is left out of
+the profitability comparison.
+
+**From the shell** (Hive Shell or SSH), like the OC tuning:
+
+```bash
+python3 /hive/miners/custom/hiveswitch/hiveswitch.py --bench RVN   # one coin
+python3 /hive/miners/custom/hiveswitch/hiveswitch.py --bench       # every coin, one after the other
+python3 /hive/miners/custom/hiveswitch/hiveswitch.py --bench-status
+```
+
+A benchmark starts within a few seconds (after a running dev fee slot, if any); watch it
+with `tail -f /var/log/miner/custom/hiveswitch.log`. `--bench-status` lists every coin with
+its measured hashrate, when it was measured and when (and why) it will be benchmarked again.
+
+**Automatic benchmarks**: one line in *Extra config*, from the most discreet to the most precise:
+
+| Setting | Benchmarks |
+|---|---|
+| `autobench off` | none: `--bench COIN` when you want |
+| `autobench new` (default) | coins with no valid measurement only: a new coin, a coin whose OC changed, every coin when the GPUs or the NVIDIA driver change |
+| `autobench on` | as `new`, plus coins earning at least half of the top coin, measured again after 30 days (a coin far behind does not need a fresh measurement) |
+| `autobench full` | as `new`, plus every coin measured again after 7 days |
+
+- One coin at a time, once the current coin has run 10 minutes; never during an OC tuning.
+- A failed benchmark (no hashrate: GPU not supported, pool down) is retried after 24 h;
+  after 3 failures in a row the coin is no longer retried automatically (`--bench COIN`
+  still works, and a success starts the count again).
+
+## Profit ranking
+
+Every 5 minutes hiveswitch computes each coin's profit per day: your measured
+hashrate × WhatToMine (or zpool) data, minus the pool fee, in BTC and in $ (BTC price
+from Coinbase, CoinGecko as backup; the developer fee is not deducted). Then:
+
+- **Rejected shares**: hiveswitch counts the accepted and rejected shares of each coin while
+  mining it (the last ~1000 shares, from 30 shares on) and deducts the rejected part.
+- **Electricity**, with `power_cost=0.15` ($/kWh): the GPUs' draw on each coin, read with
+  nvidia-smi while mining it and during its benchmark, × 24 h × the price, is deducted.
+  A coin not measured yet counts with the average draw of the others (shown `~`). Only the
+  GPUs count: the rest of the rig draws the same whatever the coin. A coin can end up
+  below zero; switching then compares the losses the same way.
+
+- The HiveOS miner line stays short (so the app still shows the total hashrate): the coin
+  mined and its profit, `1.0.0 PRL 8.01$/d`, or the most profitable coin when it is another
+  one, `1.0.0 XEL bench (top PRL 8.01$/d)`. The miner used is in the log.
+- A HiveOS message tells when another coin becomes the most profitable
+  (`hiveswitch: top coin RVN 9.20$/day (was PRL 7.90$/day)`), once, and only when it leads by
+  the switch `threshold` (no message for coins swapping places by a hair).
+- A HiveOS message also tells when a coin that hiveswitch can mine is in WhatToMine's top 10
+  but not in your config (`hiveswitch: in WhatToMine's top 10, not in your config: #2 QUANTUS
+  (quantus with srbminer), ...`), once per coin, again after 30 days if it is still there. The
+  rank is WhatToMine's, for its reference rig: add the coin with a pool and wallet, then
+  `--bench` it to see what it earns on your rig. `/profit` lists them too.
+- The full ranking, from Hive Shell:
+
+```
+curl -s 127.0.0.1:40210/profit
+```
+```
+hiveswitch 1.0.0 - mining PRL - checked 22:51 - BTC 95432$
+#1 PRL 9.21$/day (0.00009651 BTC/day) Hash: 503.10 TH/s, rejected 0.4 %, 1080 W (-3.89$)  <- mining
+#2 RVN -2.79$/day (-130%) (-0.00002924 BTC/day) Hash: 181.20 MH/s, rejected 1.1 %, 1010 W (-3.64$)
+#3 ETC -3.57$/day (-139%) (-0.00003736 BTC/day) Hash: 369.26 MH/s, ~1045 W (-3.76$)
+Not compared (no hashrate yet, or no profitability data): QUAI, ERG
+```
+
+- Profitability history: hiveswitch keeps one point per hour for 7 days (every coin ranked,
+  BTC price, coin mined), in `state.json`, so trends survive restarts. `/profit` adds the day
+  averages of the coin mined; every hour of the last 48 h with:
+
+```
+python3 /hive/miners/custom/hiveswitch/hiveswitch.py --history        # coin mined
+python3 /hive/miners/custom/hiveswitch/hiveswitch.py --history XEL    # another coin
+```
+```
+PRL profitability, day averages (BTC/day at your hashrate; $ at each hour's BTC price):
+  2026-12-02  7.99$/day  0.00013400 BTC/day  (24 h)
+  2026-12-03  7.81$/day  0.00013150 BTC/day  (24 h)  -1.9 % vs day before
+```
+
+## Pool failover
+
+hiveswitch watches the miner. The pool is considered down when there is
+**no hashrate for 4 minutes**, **no new accepted share for 20 minutes** while
+hashing, or the miner **exits 3 times in 10 minutes**. It then restarts the miner
+on the next pool of the coin, and logs it (plus a HiveOS message).
+
+- On a backup pool, it tries the main pool again after 30 min (then 1 h, 2 h, 4 h
+  while the main pool keeps failing).
+- If every pool failed, it keeps trying them in turn every 10 min.
+- **Kryptex pools get backups automatically**: for `prl-eu.kryptex.network:8048`,
+  the backups are `prl.kryptex.network:8048` (global) and `prl-us.kryptex.network:8048`.
+- Other pools: add `backup=stratum+ssl://backup.pool:4444` to the coin line
+  (same wallet and password). `backup=none` disables backups.
+
+`curl -s 127.0.0.1:40210/status` shows each coin's pools and the one in use.
+
+## Auto-update
+
+The installation URL above never changes. hiveswitch then updates itself:
+
+- when the miner starts and once a day, it asks GitHub for the latest release of
+  `Niko-F/hiveswitch` (pre-releases are ignored);
+- if it is newer, it downloads `hiveswitch-<version>.tar.gz`, checks its SHA-256
+  against the one published by GitHub, replaces its own files (your flight sheet
+  settings are kept) and restarts the miner;
+- it never downgrades, and does not retry a failed update for 6 hours.
+
+To stay on the installed version, add a line `auto_update off` to *Extra config*. To pin a version entirely, use its versioned URL instead,
+e.g. `https://github.com/Niko-F/hiveswitch/releases/download/v1.0.0/hiveswitch-1.0.0.tar.gz`.
+
+## Commands
+
+All from the rig's shell (Hive Shell or SSH), while hiveswitch runs. `hs` below stands for
+`python3 /hive/miners/custom/hiveswitch/hiveswitch.py` (`alias hs='python3 /hive/miners/custom/hiveswitch/hiveswitch.py'`).
+
+**See what it does**
+
+| Command | Shows |
+|---|---|
+| `tail -f /var/log/miner/custom/hiveswitch.log` | the log, live: switches, benchmarks, failovers, errors |
+| `curl -s 127.0.0.1:40210/profit` | the profit ranking of your coins in $/day, and the day averages of the coin mined |
+| `hs --history [COIN]` | profitability history of a coin (default: the coin mined): day averages over 7 days, every hour of the last 48 h. Also `curl -s "127.0.0.1:40210/history?coin=PRL"` |
+| `curl -s 127.0.0.1:40210/status` | full state (JSON): coin mined, measured hashrates, switch history, pools in use, fee |
+| `curl -s 127.0.0.1:40210/hiveos` | the stats sent to HiveOS (JSON) |
+| `hs --config /hive/miners/custom/hiveswitch/config.json --rank` | the ranking computed once, from the current config |
+
+**Benchmarks** (see [Benchmarks](#benchmarks))
+
+| Command | Does |
+|---|---|
+| `hs --bench RVN` | benchmark one coin now (about 5 min, on your pool) |
+| `hs --bench` | benchmark every coin, one after the other |
+| `hs --bench-status` | measured hashrate of every coin, and when and why it is benchmarked next |
+
+**OC tuning** (see [Automatic OC tuning](#automatic-oc-tuning))
+
+| Command | Does |
+|---|---|
+| `hs --tune PRL --pl 280` | tune the core clock of each GPU for PRL's algo, power limit 280 W (required) |
+| `... --what mem` | tune the memory clock instead of the core |
+| `... --step 30 --minutes 5 --validate 60` | step in MHz (core: multiple of 15), minutes per step, minutes of the final validation |
+| `hs --tune-status` | the tuning report, during and after (also `curl -s 127.0.0.1:40210/tune/report`) |
+| `hs --tune-stop` | stop the tuning, your config OC is put back |
+
+**Miner** (HiveOS commands)
+
+| Command | Does |
+|---|---|
+| `miner restart` | restart hiveswitch (applies a new Extra config) |
+| `miner stop` / `miner start` | stop / start mining |
+
+## Files on the rig
+
+- `/hive/miners/custom/hiveswitch/` — the package (replaced on update)
+- `/hive/miners/custom/hiveswitch-data/` — downloaded miners and `state.json` (measured
+  hashrates, switch and profitability history, last OC tuning)
+- `/var/log/miner/custom/hiveswitch.log` — the log
+
+## Build
+
+```bash
+bash build.sh   # -> dist/hiveswitch-<version>.tar.gz and dist/hiveswitch.tar.gz
+```
+
+Attach **both** archives to a GitHub release (not a pre-release): the fixed name
+serves new installs, the versioned one the auto-update.
+
+## Developer fee
+
+hiveswitch mines 1 % of the time for the developer, in a short slot every 2 hours (about
+72 s), to support the project. Slots are written to the log and shown in `/status`.
+
+## License
+
+MIT
