@@ -1322,6 +1322,12 @@ class ProfitDisplay(unittest.TestCase):
         d.ranking = dict(self.RANK)
         self.assertEqual(d.top_label("PRL"), " 13.78$/d")
         self.assertEqual(d.top_label("XEL"), " (top PRL 13.78$/d)")
+        # coin mined but not ranked (measured again after an OC change): no false top
+        d.coins["QUANTUS"] = {}
+        self.assertEqual(d.top_label("QUANTUS"), " measuring")
+        d.bench = {"key": "QUANTUS"}
+        self.assertEqual(d.top_label("QUANTUS"), " (top PRL 13.78$/d)")
+        d.bench = None
         d.ranking = dict(self.RANK, btc_usd=None)
         self.assertEqual(d.top_label("PRL"), "")
         self.assertEqual(d.top_label("XEL"), " (top PRL)")

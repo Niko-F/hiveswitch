@@ -290,7 +290,8 @@ from Coinbase, CoinGecko as backup; the developer fee is not deducted). Then:
 
 - The HiveOS miner line stays short (so the app still shows the total hashrate): the coin
   mined and its profit, `1.0.0 PRL 8.01$/d`, or the most profitable coin when it is another
-  one, `1.0.0 XEL bench (top PRL 8.01$/d)`. The miner used is in the log.
+  one, `1.0.0 XEL bench (top PRL 8.01$/d)`, or `1.0.0 PRL measuring` while the coin mined is
+  measured again after an OC change. The miner used is in the log.
 - A HiveOS message tells when another coin becomes the most profitable
   (`hiveswitch: top coin RVN 9.20$/day (was PRL 7.90$/day)`), once, and only when it leads by
   the switch `threshold` (no message for coins swapping places by a hair).
