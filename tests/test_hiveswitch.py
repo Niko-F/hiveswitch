@@ -241,6 +241,15 @@ class SelfUpdate(unittest.TestCase):
         self.assertIsNone(hs.find_update(self.REL, "0.7.0"))  # never downgrade
         self.assertIsNone(hs.find_update({"tag_name": "v0.6.0", "assets": []}, "0.5.0"))
 
+    def test_prune_updates(self):
+        import tempfile
+        tmp = tempfile.mkdtemp()
+        for n in ("hiveswitch-0.11.1.tar.gz", "hiveswitch-1.0.0.tar.gz", "hiveswitch-1.0.1.tar.gz", "other.txt"):
+            open(os.path.join(tmp, n), "w").close()
+        os.makedirs(os.path.join(tmp, "unpacked"))
+        hs.prune_updates(os.path.join(tmp, "hiveswitch-1.0.1.tar.gz"))
+        self.assertEqual(sorted(os.listdir(tmp)), ["hiveswitch-1.0.1.tar.gz", "other.txt", "unpacked"])
+
     def test_install_update(self):
         import tarfile, tempfile, io
         tmp = tempfile.mkdtemp()

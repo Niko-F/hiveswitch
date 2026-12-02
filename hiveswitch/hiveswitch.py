@@ -30,7 +30,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 USER_AGENT = "hiveswitch/" + VERSION
 WTM_COINS_URL = "https://whattomine.com/coins.json"
 # BTC price in USD, to show profits in $/day (first answering source wins)
@@ -1011,6 +1011,19 @@ def install_update(archive, package_dir):
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+def prune_updates(keep):
+    """Delete the update archives of older versions, keep the one just installed."""
+    folder = os.path.dirname(keep)
+    for name in os.listdir(folder):
+        path = os.path.join(folder, name)
+        if (name.startswith("hiveswitch-") and name.endswith((".tar.gz", ".tar.gz.part"))
+                and path != keep and os.path.isfile(path)):
+            try:
+                os.remove(path)
+            except OSError as e:
+                log.warning("cannot delete old update archive %s: %s", name, e)
+
+
 def self_update(state, state_path, now):
     """Install the latest GitHub release if it is newer. Returns True if installed (restart needed)."""
     try:
@@ -1026,8 +1039,13 @@ def self_update(state, state_path, now):
         save_json(state_path, state)
         log.info("updating hiveswitch %s -> %s from %s", VERSION, ver, url)
         archive = os.path.join(DATA_DIR, "updates", "hiveswitch-%s.tar.gz" % ver)
-        download_file(url, archive, sha)
+        digest = download_file(url, archive, sha)
+        if sha:
+            log.info("update archive sha256 OK (%s, as published on GitHub)", digest)
+        else:
+            log.warning("update archive sha256 %s: no checksum published on GitHub, not verified", digest)
         install_update(archive, HERE)
+        prune_updates(archive)
         hive_message("info", "hiveswitch: updated %s -> %s" % (VERSION, ver))
         return True
     except Exception as e:

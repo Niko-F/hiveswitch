@@ -347,8 +347,9 @@ The installation URL above never changes. hiveswitch then updates itself:
 - when the miner starts and once a day, it asks GitHub for the latest release of
   `Niko-F/hiveswitch` (pre-releases are ignored);
 - if it is newer, it downloads `hiveswitch-<version>.tar.gz`, checks its SHA-256
-  against the one published by GitHub, replaces its own files (your flight sheet
-  settings are kept) and restarts the miner;
+  against the one published by GitHub (`sha256 OK` in the log), replaces its own files
+  (your flight sheet settings are kept), deletes the archives of older versions and
+  restarts the miner;
 - it never downgrades, and does not retry a failed update for 6 hours.
 
 To stay on the installed version, add a line `auto_update off` to *Extra config*. To pin a version entirely, use its versioned URL instead,
