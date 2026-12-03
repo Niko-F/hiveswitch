@@ -1242,6 +1242,43 @@ class OcTune(unittest.TestCase):
         self.assertEqual(tu.good, [1875 + 10 * 15])
         self.assertEqual(action, "done")
 
+    def test_keep_gpu_at_its_start(self):
+        base = dict(self.BASE, core_lock="1860 1875 1875 1875")
+        tu = hs.OcTuner(base, 4, keep=[0])
+        ceilings = [1860, 1920, 1905, 1960]
+        for _ in range(60):
+            bad = {i for i, c in enumerate(tu.cur) if c > ceilings[i]}
+            action = tu.result([c * 1e8 for c in tu.cur], bad, "GPU error" if bad else None)
+            self.assertEqual(tu.cur[0], 1860)
+            if action != "next":
+                break
+        self.assertEqual(action, "done")
+        self.assertEqual(tu.good, [1860, 1905, 1890, 1935])
+        self.assertIn("kept at 1860", tu.summary()[0])
+        # a GPU error on the kept GPU is reported, never lowers it; an unattributed one in
+        # validation blames the others only
+        tu = hs.OcTuner(self.BASE, 2, keep=[0], max_steps=1)
+        tu.result([1.0, 1.0])
+        self.assertEqual(tu.cur, [1875, 1890])
+        tu.result([1.0, 1.1], {0}, "GPU error")
+        self.assertEqual(tu.good, [1875, 1890])
+        self.assertIn("kept at 1875, GPU error", tu.why[0])
+        self.assertEqual(tu.phase, "validate")
+        tu.result([None, None], (), "miner exited")  # retried once
+        tu.result([None, None], (), "miner exited")
+        self.assertEqual(tu.good, [1875, 1875])
+
+    def test_request_tune_keep(self):
+        d = hs.Daemon.__new__(hs.Daemon)
+        d.coins = {"PRL": {"algo": "pearlhash"}}
+        d.tune = d.tune_request = None
+        note = d.request_tune("prl", 280, keep="0, 2")
+        self.assertEqual(d.tune_request["keep"], [0, 2])
+        self.assertIn("GPU 0,2 kept", note)
+        d.tune_request = None
+        with self.assertRaises(hs.HiveSwitchError):
+            d.request_tune("prl", 280, keep="x")
+
     def test_unstable_start_aborts(self):
         tu = hs.OcTuner(self.BASE, 2)
         self.assertEqual(tu.result([1.0, 1.0], {1}, "GPU error"), "abort")
@@ -1290,7 +1327,7 @@ class OcTune(unittest.TestCase):
             d.request_tune("XYZ", "280")
         self.assertIn("pl 280 W", d.request_tune("prl", "280"))
         self.assertEqual(d.tune_request, {"key": "PRL", "pl": 280, "what": "core", "step": None, "minutes": 3,
-                                          "validate": 30})
+                                          "validate": 30, "keep": []})
         with self.assertRaises(hs.HiveSwitchError):
             d.request_tune("PRL", "280")  # already queued
 

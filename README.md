@@ -249,6 +249,9 @@ python3 /hive/miners/custom/hiveswitch/hiveswitch.py --tune PRL --pl 280
   hashrate no longer rises (power or temperature limit), or after 10 steps. After a failure
   it keeps **one step below** its last stable clock, as a safety margin.
 - The final values then run for the validation time. A GPU failing there goes one more step down.
+- `--keep 0` (GPU indexes, e.g. `0,2`, in nvidia-smi order) leaves those GPUs at their starting
+  value the whole time: for a card you know is unstable higher. A GPU error on it is reported,
+  it is never lowered.
 - Expect GPU errors during tuning: that is how the limit is found. The miner is restarted
   after each one. If the hashrate does not come back after a GPU error, tuning stops and asks
   for a reboot.
@@ -439,6 +442,7 @@ All from the rig's shell (Hive Shell or SSH), while hiveswitch runs. `hs` below 
 |---|---|
 | `hs --tune PRL --pl 280` | tune the core clock of each GPU for PRL's algo, power limit 280 W (required) |
 | `... --what mem` | tune the memory clock instead of the core |
+| `... --keep 0` | leave GPU 0 at its starting clock while the others are tuned |
 | `... --step 30 --minutes 5 --validate 60` | step in MHz (core: multiple of 15), minutes per step, minutes of the final validation |
 | `hs --tune-status` | the tuning report, during and after (also `curl -s 127.0.0.1:40210/tune/report`) |
 | `hs --tune-stop` | stop the tuning, your config OC is put back |

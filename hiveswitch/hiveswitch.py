@@ -1722,6 +1722,7 @@ class OcTuner(object):
       - it fails (GPU error, no hashrate): kept one step below its last stable value (margin),
       - its hashrate no longer rises (clock capped by power or temperature): last stable value,
       - it reached max_steps.
+    GPUs in keep (indexes) stay at their starting value the whole time, even after a GPU error.
     Then the final values run a long validation; a GPU failing there goes one step down.
     result() returns "next" (apply oc() and measure again), "done" or "abort"."""
 
@@ -1729,7 +1730,7 @@ class OcTuner(object):
     MAX_FAILS = 8          # failures in total before giving up
     MAX_VALIDATIONS = 3
 
-    def __init__(self, base, gpus, what="core", max_steps=10, step=None):
+    def __init__(self, base, gpus, what="core", max_steps=10, step=None, keep=()):
         norm = normalize_oc(base)
         locked = lambda f: any(int(x) > 0 for x in norm[f].split())
         if what == "core":
@@ -1748,6 +1749,9 @@ class OcTuner(object):
         self.first = [None] * gpus
         self.state = ["climb"] * gpus
         self.why = [""] * gpus
+        self.keep = {i for i in keep if 0 <= i < gpus}
+        for i in self.keep:
+            self.state[i], self.why[i] = "kept", "kept at %d" % self.start[i]
         self.steps = [0] * gpus
         self.fails = [0] * gpus
         self.phase = "base"
@@ -1790,8 +1794,12 @@ class OcTuner(object):
                 self.retried = True
                 return "next"
             changed = {i for i in range(self.n) if self.cur[i] != self.good[i]}
-            bad = changed if self.phase == "climb" and changed else set(range(self.n))
+            bad = changed if self.phase == "climb" and changed else set(range(self.n)) - self.keep
         self.retried = False
+        for i in bad & self.keep:  # never lowered: the GPU error is only reported
+            self.why[i] = "kept at %d, %s" % (self.start[i], unattributed or "GPU error")
+        if self.phase != "base":
+            bad -= self.keep
         cut = bool(unattributed)  # round cut short: GPUs without a measurement are measured again
         why = unattributed or "GPU error"
         if self.phase == "base":
@@ -3046,11 +3054,12 @@ class Daemon(object):
         self.start(b["back"], "after benchmark", record=False)
 
     # -- OC tuning -------------------------------------------------------- #
-    def request_tune(self, key, pl, what="core", step=None, minutes=None, validate=None):
+    def request_tune(self, key, pl, what="core", step=None, minutes=None, validate=None, keep=None):
         """Queue an OC tuning of a coin's algo, from the local API. The power limit is required:
         tuning never goes above it. step: MHz per step (default 15 on the core); minutes: measure
         time per step (default 3, plus 1 min to settle); validate: minutes of the final run
-        (default 30). Returns a short description."""
+        (default 30); keep: GPU indexes (e.g. "0" or "0,2") left at their starting value.
+        Returns a short description."""
         key = (key or "").upper()
         if key not in self.coins:
             raise HiveSwitchError("tune: unknown coin %r (coins: %s)" % (key, ", ".join(self.coins)))
@@ -3079,12 +3088,18 @@ class Daemon(object):
             raise HiveSwitchError("tune: step=%d, the core clock moves by 15 MHz: use 15, 30, 45..." % step)
         minutes = number("minutes", minutes, 1, 60, self.TUNE_MEASURE_SEC // 60)
         validate = number("validate", validate, 5, 240, self.TUNE_VALIDATE_SEC // 60)
+        kept = []
+        for x in str(keep or "").replace(" ", ",").split(","):
+            if x.strip():
+                kept.append(number("keep", x.strip(), 0, 31, None))
+        kept = sorted(set(kept))
         if self.tune or self.tune_request:
             raise HiveSwitchError("tune: already running (stop it with /tune?stop=1)")
         self.tune_request = {"key": key, "pl": pl, "what": what, "step": step, "minutes": minutes,
-                             "validate": validate}
-        return ("OC tuning of %s (%s, %s) queued: pl %d W, step %s MHz, %d min per step, %d min validation"
-                % (key, self.coins[key]["algo"], what, pl, step or "default", minutes, validate))
+                             "validate": validate, "keep": kept}
+        return ("OC tuning of %s (%s, %s) queued: pl %d W, step %s MHz, %d min per step, %d min validation%s"
+                % (key, self.coins[key]["algo"], what, pl, step or "default", minutes, validate,
+                   ", GPU %s kept" % ",".join(map(str, kept)) if kept else ""))
 
     def stop_tune(self):
         self.tune_request = None
@@ -3135,7 +3150,10 @@ class Daemon(object):
             buses = gpu_buses()
             if not buses:
                 raise HiveSwitchError("nvidia-smi gives no GPU")
-            tuner = OcTuner(base, len(buses), req["what"], step=req.get("step"))
+            keep = req.get("keep") or []
+            if any(i >= len(buses) for i in keep):
+                raise HiveSwitchError("keep=%s: this rig has GPU 0 to %d" % (",".join(map(str, keep)), len(buses) - 1))
+            tuner = OcTuner(base, len(buses), req["what"], step=req.get("step"), keep=keep)
             binary = ensure_miner(job["miner"])
         except Exception as e:
             log.warning("OC tune %s: cannot start (%s)", key, e)
@@ -3424,7 +3442,8 @@ class Daemon(object):
                             body = {"note": daemon.stop_tune()}
                         elif q.get("coin"):
                             body = {"note": daemon.request_tune(q["coin"], q.get("pl"), q.get("what") or "core",
-                                                                q.get("step"), q.get("minutes"), q.get("validate")),
+                                                                q.get("step"), q.get("minutes"), q.get("validate"),
+                                                                q.get("keep")),
                                     "follow": "tail -f /var/log/miner/custom/hiveswitch.log | grep 'OC tune'"}
                         else:
                             body = daemon.tune_status()
@@ -3573,6 +3592,11 @@ def tune_cli(args):
         for name in ("step", "minutes", "validate"):
             if getattr(args, name) is not None:
                 url += "&%s=%d" % (name, getattr(args, name))
+        if args.keep:
+            if not re.fullmatch(r"\d+(,\d+)*", args.keep.replace(" ", "")):
+                print("--keep takes GPU indexes separated by commas, e.g. --keep 0 or --keep 0,2")
+                return 2
+            url += "&keep=%s" % args.keep.replace(" ", "")
     try:
         body = http_get_json(url, timeout=10)
     except Exception as e:
@@ -3595,6 +3619,8 @@ def main(argv=None):
                    "memory lock, 100 on a memory offset)")
     p.add_argument("--minutes", type=int, help="measure time per step for --tune (default 3, plus 1 to settle)")
     p.add_argument("--validate", type=int, help="minutes of the final validation run for --tune (default 30)")
+    p.add_argument("--keep", metavar="GPUS", help="GPU indexes left at their starting value during --tune, "
+                   "e.g. 0 or 0,2")
     p.add_argument("--tune-status", action="store_true", help="show the running or last OC tuning")
     p.add_argument("--tune-stop", action="store_true", help="stop the running OC tuning")
     p.add_argument("--bench", nargs="?", const="", metavar="COIN",
