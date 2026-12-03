@@ -1027,6 +1027,17 @@ class DaemonZpool(unittest.TestCase):
         self.assertAlmostEqual(revs["ZP-KAWPOW"], hs.zpool_revenue(Zpool.STATUS["kawpow"], 181e6))
         self.assertIn("PRL", revs)
 
+    def test_unmeasured_coin_messages(self):
+        d = hs.Daemon(self.cfg, 0)
+        d.state["current"] = "PRL"  # mined, its measurement was reset (OC changed): no bench advice
+        with self.assertLogs(hs.log, "INFO") as cm:
+            d.revenues()
+        text = "\n".join(cm.output)
+        self.assertIn("PRL: measuring its hashrate while it mines (30 min", text)
+        self.assertNotIn("--bench PRL", text)
+        self.assertIn("ZP-KAWPOW: no hashrate configured or measured, skipped (benchmark it: "
+                      "hiveswitch.py --bench ZP-KAWPOW", text)
+
     def test_zpool_down_at_start(self):
         self.zpool_up = False
         d = hs.Daemon(self.cfg, 0)

@@ -30,7 +30,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-VERSION = "1.0.2"
+VERSION = "1.0.3"
 USER_AGENT = "hiveswitch/" + VERSION
 WTM_COINS_URL = "https://whattomine.com/coins.json"
 # BTC price in USD, to show profits in $/day (first answering source wins)
@@ -1778,8 +1778,13 @@ class Daemon(object):
         for key, c in self.coins.items():
             hs = self.hashrate(key)
             if not hs:
-                log.warning("%s: no hashrate configured or measured, skipped (benchmark it: "
-                            "hiveswitch.py --bench %s, or 'autobench on')", key, key)
+                if key == self.state.get("current"):
+                    # being mined (first run, or OC changed): measured while it mines, no benchmark
+                    log.info("%s: measuring its hashrate while it mines (%d min with the current OC), "
+                             "no benchmark needed", key, self.MIN_SAMPLES * self.SAMPLE_SEC // 60)
+                else:
+                    log.warning("%s: no hashrate configured or measured, skipped (benchmark it: "
+                                "hiveswitch.py --bench %s, or 'autobench on')", key, key)
                 continue
             if c.get("source") == "zpool":
                 st = zstatus.get(c["zpool_algo"])
