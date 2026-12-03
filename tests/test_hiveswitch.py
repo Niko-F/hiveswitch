@@ -175,10 +175,36 @@ class SrbMiner(unittest.TestCase):
     def test_algo_selects_miner(self):
         cfg = {"flight_sheet": {}, "meta_coin": None, "extra": {"coins": {
             "EPIC": {"algo": "progpow_epic", "url": "u", "user": "w", "hashrate": "155MH"},
-            "PRL": {"algo": "pearlhash", "url": "u", "user": "w", "hashrate": "505TH"}}}}
+            "PRL": {"algo": "pearlhash", "url": "u", "user": "w", "hashrate": "505TH"},
+            "PRLK": {"algo": "pearlhash", "url": "stratum+ssl://prl-eu.kryptex.network:8048", "user": "w"}}}}
         coins = hs.build_coins(cfg, "Rig2")
         self.assertEqual(coins["EPIC"]["miner"], "srbminer")
-        self.assertEqual(coins["PRL"]["miner"], "krig")
+        self.assertEqual(coins["PRL"]["miner"], "srbminer")  # KRig: 3 % minimum fee outside Kryptex
+        self.assertEqual(coins["PRLK"]["miner"], "krig")  # 0 % on Kryptex
+
+    def test_krig_quantus(self):
+        job = {"algo": "quantus", "url": "stratum+ssl://qtc-eu.kryptex.network:8049", "user": "krx1/w"}
+        args = hs.MINERS["krig"]["args"](job, 40211)
+        self.assertEqual(args[:2], ["--coin", "quantus"])
+        self.assertNotIn("--coin", hs.MINERS["krig"]["args"](dict(job, algo="pearlhash"), 40211))
+        self.assertEqual(hs.pick_miner("quantus", job["url"]), "krig")
+        self.assertEqual(hs.pick_miner("quantus", "stratum+tcp://de.quantus.herominers.com:1190"), "srbminer")
+
+    def test_measure_belongs_to_its_miner(self):
+        d = hs.Daemon.__new__(hs.Daemon)
+        d.coins = {"QUANTUS": {"algo": "quantus", "miner": "krig", "hashrate_hs": None}}
+        d.oc_matches = lambda stored, key: True
+        d.state = {"measured": {"QUANTUS": {"hs": 1.9e9, "n": 99, "w": 680, "miner": "srbminer"}}}
+        self.assertIsNone(d.hashrate("QUANTUS"))  # SRBMiner's rate says nothing about KRig's
+        self.assertIsNone(d.watts("QUANTUS"))
+        d.state["measured"]["QUANTUS"]["miner"] = "krig"
+        self.assertEqual(d.hashrate("QUANTUS"), 1.9e9)
+
+    def test_legacy_measure_miner(self):
+        auto = {"miner_auto": True}
+        self.assertEqual(hs.legacy_miner(dict(auto, algo="quantus", miner="krig")), "srbminer")
+        self.assertEqual(hs.legacy_miner(dict(auto, algo="pearlhash", miner="srbminer")), "krig")
+        self.assertEqual(hs.legacy_miner({"algo": "quantus", "miner": "krig"}), "krig")  # miner= forced
 
 
 class FindWtmCoin(unittest.TestCase):
@@ -2100,10 +2126,20 @@ class BareTicker(unittest.TestCase):
     def test_unknown_ticker_alone_is_skipped(self):
         cfg = {"flight_sheet": {"url": "stratum+ssl://prl-eu.kryptex.network:8048", "user": "krx1/w",
                                 "algo": "pearlhash"}, "meta_coin": "PRL",
-               "extra": hs.parse_simple_config("RVN; QUANTUS; PRL fee=1; oc quantus core=150")}
+               "extra": hs.parse_simple_config("RVN; FOOCOIN; PRL fee=1; oc quantus core=150")}
         coins = hs.build_coins(cfg, "w")
-        self.assertEqual(sorted(coins), ["PRL", "RVN"])  # QUANTUS would have mined PRL under its name
+        self.assertEqual(sorted(coins), ["PRL", "RVN"])  # FOOCOIN would have mined PRL under its name
         self.assertEqual(coins["PRL"]["pool_fee_pct"], 1.0)
+
+    def test_kryptex_quantus(self):
+        cfg = {"flight_sheet": {"url": "stratum+ssl://prl-eu.kryptex.network:8048", "user": "krx1/w",
+                                "algo": "pearlhash"}, "meta_coin": "PRL",
+               "extra": hs.parse_simple_config("QUANTUS fee=3")}
+        q = hs.build_coins(cfg, "w")["QUANTUS"]
+        self.assertEqual((q["algo"], q["miner"], q["url"]),
+                         ("quantus", "krig", "stratum+ssl://qtc-eu.kryptex.network:8049"))
+        self.assertEqual(q["user"], "krx1/w")
+        self.assertEqual(q["pool_fee_pct"], 3.0)
 
 
 if __name__ == "__main__":

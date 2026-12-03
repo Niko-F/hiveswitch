@@ -68,13 +68,17 @@ MINERS = {
         "sha256": "a9ce64bb155856f310aad3f50653920f6325c7a13f4f285cf1b2d8ce426de106",
         "binary": "krig-miner",
         "lib_dir": "lib",
-        "algos": ["pearlhash"],
-        "args": lambda job, port: ["--url", job["url"], "--user", job["user"], "--password", job.get("pass") or "x",
-                                   "--api-host", "127.0.0.1", "--api-port", str(port)] + job.get("extra_args", []),
+        # krig-miner --help (1.8.2): "--coin pearl (default; aliases: prl, pearlhash)", "quantus (alias: qtc)";
+        # "Devfee: 0% on Kryptex pools; 3% minimum on other pools." -> picked on Kryptex pools only
+        "algos": ["pearlhash", "quantus"],
+        "kryptex_only": True,
+        "args": lambda job, port: (["--coin", "quantus"] if job.get("algo") == "quantus" else []) + [
+            "--url", job["url"], "--user", job["user"], "--password", job.get("pass") or "x",
+            "--api-host", "127.0.0.1", "--api-port", str(port)] + job.get("extra_args", []),
         "stats": "hiveos",
     },
-    # Multi-algo miner for the alternatives to Pearl. Pearl itself stays on KRig
-    # (0% fee vs 3% in SRBMiner); force "miner": "srbminer" on a coin to override.
+    # Multi-algo miner. On Kryptex pools Pearl and Quantus go to KRig (0 % fee there, 2 % in
+    # SRBMiner); force "miner": "srbminer" on a coin to override.
     "srbminer": {
         "version": "3.9.2",
         "url": "https://github.com/doktor83/SRBMiner-Multi/releases/download/{version}/"
@@ -612,7 +616,12 @@ KRYPTEX_COINS = {
     "ERG": ("autolykos2", 7021, "erg-eu", None),
     "CFX": ("octopus", 7027, "cfx-eu", None),
     "ETHW": ("ethash", 7034, "ethw-eu", None),
+    # pool.kryptex.com/qtc, read from rig2 2026-12-03: "Quantus", servers qtc(-eu/-us/...).kryptex.network,
+    # TCP 7049 / SSL 8049, "wallet/worker or username/worker", auto-convert; KRig needs stratum+ssl on Kryptex.
+    # Same chain as WhatToMine's QUANTUS (QPoW): block heights matched within 3 blocks.
+    "QUANTUS": ("quantus", 8049, "qtc-eu", "krig"),
 }
+KRYPTEX_SSL_PORTS = {8049}  # shortcuts on a TLS port: stratum+ssl://
 # Kryptex coins paid only to your own wallet (no auto-convert, so no Kryptex account login).
 # pool.kryptex.com/quai-kawpow, read from rig2 2026-12-03: "Wallet format: wallet/worker" only,
 # "Auto-convert: Coming soon / No"; a krx account gets "Invalid login".
@@ -880,9 +889,21 @@ ZPOOL_ALGOS = {  # zpool algo -> our algo name (miner support)
 }
 
 
-def pick_miner(algo):
+def pick_miner(algo, url=None):
+    """First miner of MINERS for an algo. A miner free only on Kryptex (KRig) is skipped for
+    another pool (url given and not Kryptex)."""
     return next((name for name, m in MINERS.items() if algo in m["algos"]
-                 and not (m.get("nvidia_only") and not has_nvidia())), None)
+                 and not (m.get("nvidia_only") and not has_nvidia())
+                 and not (m.get("kryptex_only") and url is not None and not is_kryptex(url))), None)
+
+
+def legacy_miner(c):
+    """The miner a coin had before 1.0.5, for a measurement saved without one: then the first
+    miner of MINERS was chosen whatever the pool, and KRig mined Pearl only."""
+    if not c.get("miner_auto"):
+        return c.get("miner")
+    algo = (c.get("algo") or "").lower()
+    return "krig" if algo == "pearlhash" else pick_miner(algo, "")
 
 
 def zpool_coins(zp, status, worker):
@@ -891,7 +912,7 @@ def zpool_coins(zp, status, worker):
     wanted = [a.lower() for a in zp.get("algos") or []]
     for zalgo, algo in ZPOOL_ALGOS.items():
         st = status.get(zalgo)
-        miner = pick_miner(algo)
+        miner = pick_miner(algo, "")  # zpool: not a Kryptex pool
         if not st or not miner or (wanted and zalgo not in wanted):
             continue
         url = "stratum+tcp://%s.%s.mine.zpool.ca:%d" % (zalgo, zp.get("region") or "eu", int(st["port"]))
@@ -947,7 +968,8 @@ def build_coins(cfg, worker):
             c.setdefault("algo", algo)
             if miner and not (miner == "rigel" and not has_nvidia()):
                 c.setdefault("miner", miner)
-            c["url"] = "stratum+tcp://%s.kryptex.network:%d" % (host or key.lower(), port)
+            c["url"] = "stratum+%s://%s.kryptex.network:%d" % ("ssl" if port in KRYPTEX_SSL_PORTS else "tcp",
+                                                               host or key.lower(), port)
         if key != fs_key and fs_key != "COIN" and not c.get("url") and not c.get("algo"):
             # a ticker alone that is neither the flight sheet coin nor a Kryptex shortcut: it would
             # take the flight sheet's pool and mine that coin under another name
@@ -979,8 +1001,8 @@ def build_coins(cfg, worker):
     for key, c in coins.items():
         algo = (c.get("algo") or "").lower()
         if not c.get("miner"):
-            c["miner"] = next((name for name, m in MINERS.items() if algo in m["algos"]
-                               and not (m.get("nvidia_only") and not has_nvidia())), None)
+            c["miner"] = pick_miner(algo, c.get("url") or "")
+            c["miner_auto"] = True
         if c["miner"] not in MINERS:
             raise HiveSwitchError("coin %s: unknown or missing miner %r (known: %s)"
                                   % (key, c.get("miner"), ", ".join(sorted(MINERS))))
@@ -1901,6 +1923,9 @@ class Daemon(object):
         self.tune_request = None
         self.check_gpus()
         self.state.pop("benchnow_done", None)  # older versions
+        for k, m in (self.state.get("measured") or {}).items():
+            if k in self.coins and isinstance(m, dict) and "miner" not in m:
+                m["miner"] = legacy_miner(self.coins[k])
         failed = self.state.get("bench_failed") or {}
         for k in [k for k in failed if k not in self.coins]:
             del failed[k]  # coin removed or skipped: a fresh start when it comes back (new wallet, pool)
@@ -1913,9 +1938,14 @@ class Daemon(object):
         self.xid_mark = max([x[0] for x in gpu_xids()] or [0])  # GPU errors already in the log
 
     # -- profitability ---------------------------------------------------- #
+    def measure_ok(self, m, key):
+        """Was this measurement taken with the OC and the miner this coin gets now?"""
+        miner = (getattr(self, "coins", {}).get(key) or {}).get("miner")
+        return self.oc_matches(m.get("oc"), key) and (not m.get("miner") or not miner or m["miner"] == miner)
+
     def hashrate(self, key):
         m = self.state["measured"].get(key)
-        if m and m.get("n", 0) >= self.MIN_SAMPLES and self.oc_matches(m.get("oc"), key):
+        if m and m.get("n", 0) >= self.MIN_SAMPLES and self.measure_ok(m, key):
             return m["hs"]
         return self.coins[key]["hashrate_hs"]
 
@@ -1979,7 +2009,7 @@ class Daemon(object):
     def watts(self, key):
         """GPU power draw (W) measured for a coin with its current OC, or None."""
         m = self.state["measured"].get(key)
-        if m and m.get("w") and self.oc_matches(m.get("oc"), key):
+        if m and m.get("w") and self.measure_ok(m, key):
             return m["w"]
         return None
 
@@ -2402,7 +2432,7 @@ class Daemon(object):
             return "#%d %s ~%s (%s, your %s hashrate%s)" % (
                 row["rank"], tag, self.units.money(row["btc"], (self.ranking or {}).get("btc_usd")), algo,
                 row["from"], skipped)
-        how = "%s with %s" % (algo, pick_miner(algo)) if algo else "no supported miner"
+        how = "%s with %s" % (algo, pick_miner(algo, "") or pick_miner(algo)) if algo else "no supported miner"
         return "#%d %s (%s)%s" % (row["rank"], tag, how, ", data lagging" if e.get("lagging") else "")
 
     def announce_new_coins(self, now, price=None):
@@ -2514,8 +2544,9 @@ class Daemon(object):
         if key not in self.coins:
             return
         m = self.state["measured"].get(key)
-        if not m or not self.oc_matches(m.get("oc"), key):
-            m = self.state["measured"][key] = {"hs": khs * 1000.0, "n": 0, "oc": self.oc_sig(key)}
+        if not m or not self.measure_ok(m, key):
+            m = self.state["measured"][key] = {"hs": khs * 1000.0, "n": 0, "oc": self.oc_sig(key),
+                                               "miner": self.coins[key].get("miner")}
         m["hs"] = m["hs"] * 0.95 + khs * 1000.0 * 0.05
         m["n"] += 1
         m["t"] = time.time()
@@ -2693,6 +2724,8 @@ class Daemon(object):
             why = "never measured"
         elif not self.oc_matches(m.get("oc"), key):
             why = "measured with another OC"
+        elif not self.measure_ok(m, key):
+            why = "measured with another miner (%s)" % m.get("miner")
         elif "bench" in m and m.get("bv", 1) < self.BENCH_VERSION and m.get("n", 0) <= self.MIN_SAMPLES:
             why = "benchmarked by an older version"
         elif m.get("n", 0) < self.MIN_SAMPLES:
@@ -2842,7 +2875,7 @@ class Daemon(object):
             old = self.state["measured"].get(key) or {}
             m = self.state["measured"][key] = {"hs": hs, "n": self.MIN_SAMPLES, "t": now, "bench": now,
                                                "bv": self.BENCH_VERSION, "oc": self.oc_sig(key),
-                                               "warmup": b.get("warmup")}
+                                               "warmup": b.get("warmup"), "miner": self.coins[key].get("miner")}
             if b.get("watts"):
                 m["w"] = round(median(b["watts"]), 1)
             if old.get("oc") == m["oc"]:  # same OC: keep the shares counted while mining it

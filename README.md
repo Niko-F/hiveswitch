@@ -24,13 +24,14 @@ of your coins, and shows the usual stats in HiveOS.
 
 | Miner | Algorithms (`algo` value) | Miner fee |
 |---|---|---|
-| [KRig](https://github.com/kryptex/krig-miner) 1.8.2 | `pearlhash` | 0% |
+| [KRig](https://github.com/kryptex/krig-miner) 1.8.2 | `pearlhash`, `quantus` (Kryptex pools only) | 0% on Kryptex (3% minimum elsewhere) |
 | [SRBMiner-MULTI](https://github.com/doktor83/SRBMiner-Multi) 3.9.2 | `kawpow`, `xelishashv3`, `progpow_epic`, `progpow_zano`, `evrprogpow`, `firopow`, `meowpow`, `autolykos2`, `etchash`, `ethash`, `fishhash`, `qhash`, `heavyhash`, `blake3_decred`, `phihash`, `oggpow`, `verthash`, `xhash`, `sha256d_csd`, `cryptonight_gpu`, `quantus`, `noid` (+ `pearlhash` if forced) | 0–3% depending on algo |
 | [Rigel](https://github.com/rigelminer/rigel) 1.23.2 (NVIDIA only) | `alephium`, `abelian`, `autolykos2`, `etchash`, `ethash`, `fishhash`, `karlsenhashv2`, `kawpow` (RVN, QUAI, XNA), `nexapow`, `octopus`, `progpowz`, `sha256ton`, `sha3x`, `sha512256d`, `xelishashv3` | 0.7–2% depending on algo |
 | [lolMiner](https://github.com/Lolliedieb/lolMiner-releases) 1.98a | `alephium`, `autolykos2`, `etchash`, `ethash`, `fishhash`, `zelhash` (FLUX), `karlsenhashv2`, `nexapow`, `octopus`, `pyrinhashv2`, `sha512256d` (RXD), `ubqhash`, `sha3x`, `ethashb3` | 0.7–2% depending on algo |
 
 When several miners support an algo, the first one in this table is used (Rigel is
-skipped on rigs without NVIDIA GPUs); add `miner=lolminer` (or `rigel`, `srbminer`) to a
+skipped on rigs without NVIDIA GPUs, KRig on pools other than Kryptex, where its fee is
+3% or more: SRBMiner mines Pearl there for 3% and Quantus for 2%); add `miner=lolminer` (or `rigel`, `srbminer`) to a
 coin line to choose. Miners are downloaded from their official GitHub releases on first use
 (archive hash checked when pinned) into `/hive/miners/custom/hiveswitch-data/miners/`.
 
@@ -99,11 +100,14 @@ recognises the algo and the URL, so their order does not matter; spaces between
 columns are free.
 
 - `%WORKER_NAME%` is replaced by the rig name.
-- Shortcut for Kryptex coins (`RVN`, `ETC`, `XEL`, `NEXA`, `ALPH`, `QUAI`, `ERG`, `CFX`, `ETHW`):
+- Shortcut for Kryptex coins (`RVN`, `ETC`, `XEL`, `NEXA`, `ALPH`, `QUAI`, `ERG`, `CFX`, `ETHW`,
+  `QUANTUS`, mined with KRig over TLS on `qtc-eu.kryptex.network:8049`):
   the algo and pool can be left out. With a Kryptex account (`krx...`) in the flight sheet the
   ticker alone is enough (`RVN fee=1 core=100 mem=2000 pl=300`); `ERG:krxOTHER` (or
   `kryptex/ERG:krxOTHER`) uses another account. Any other ticker alone is skipped with a
   warning in the log: it needs its algo, pool URL and wallet.
+- A measured hashrate belongs to its miner: when a coin changes miner (Quantus from SRBMiner
+  on another pool to KRig on Kryptex, say), it is measured again.
 - `QUAI` is the exception: Kryptex pays it only to your own QUAI wallet (no auto-convert, a
   `krx...` account gets "Invalid login"), so write `QUAI:YOUR_QUAI_ADDRESS`. A QUAI line with a
   Kryptex account is skipped with a warning. Kryptex pays QUAI from 100 QUAI, two weeks after the
