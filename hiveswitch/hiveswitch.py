@@ -2000,6 +2000,11 @@ class Daemon(object):
     TUNE_VALIDATE_SEC = 1800
     TUNE_NO_HASH_SEC = 180
     TUNE_LOCK_CHECK_SEC = 120  # read back the locked clocks every 2 min while measuring
+    # A step fails on rejected shares only from this many in the step AND above this share of them:
+    # miners count pool stale shares as rejected (KRig 1.8.2: 2 stale in 25 min on rig2, 0 rejected,
+    # failed a 60 min validation at a stable OC); a GPU computing wrong gives many more.
+    TUNE_REJ_MIN = 3
+    TUNE_REJ_PCT = 2.0
     power_cost = 0.0           # per kWh in the fiat of unit= ($ by default), 0: not deducted (set in __init__)
     units = DEFAULT_UNITS      # profit display (set in __init__)
     notify = NOTIFY_DEFAULTS   # optional HiveOS messages (set in __init__)
@@ -3184,7 +3189,7 @@ class Daemon(object):
                 self.child = Child(t["job"], t["binary"], CHILD_API_PORT)
         n = len(t["buses"])
         t["round"] = {"started": now, "hashing": None, "samples": [[] for _ in range(n)], "zero": [0] * n,
-                      "rej": None, "restarted": restart, "w": [[] for _ in range(n)], "temp": [[] for _ in range(n)],
+                      "rej": None, "acc": None, "restarted": restart, "w": [[] for _ in range(n)], "temp": [[] for _ in range(n)],
                       "mhz": [[] for _ in range(n)], "checked": False, "relocked": []}
         self.tune_check_locks("applied")
 
@@ -3240,11 +3245,12 @@ class Daemon(object):
             return
         ar = st.get("ar") if isinstance(st, dict) else None
         rej = ar[1] if isinstance(ar, list) and len(ar) > 1 and isinstance(ar[1], (int, float)) else None
+        acc = ar[0] if isinstance(ar, list) and ar and isinstance(ar[0], (int, float)) else None
         if now - r["hashing"] < self.TUNE_SETTLE_SEC:
-            r["rej"] = rej
+            r["rej"], r["acc"] = rej, acc
             return
-        if rej is not None and r["rej"] is not None and rej > r["rej"]:
-            return self.tune_round_done(now, set(), "rejected share", restart=False)
+        if self.tune_rejects_failed(r, acc, rej):
+            return self.tune_round_done(now, set(), "rejected shares", restart=False)
         if now - (r.get("checked") or 0) >= self.TUNE_LOCK_CHECK_SEC:
             r["checked"] = now
             self.tune_check_locks("while measuring")
@@ -3266,6 +3272,18 @@ class Daemon(object):
         length = t["validate_sec"] if t["tuner"].phase == "validate" else t["measure_sec"]
         if now - r["hashing"] >= self.TUNE_SETTLE_SEC + length:
             self.tune_round_done(now, set(), None, restart=False)
+
+    def tune_rejects_failed(self, r, acc, rej):
+        """True when the step's rejected shares (since the settle time) show an unstable GPU: at
+        least TUNE_REJ_MIN of them and more than TUNE_REJ_PCT % of the step's shares. One or two
+        stale shares (pool latency, counted as rejected by the miners) do not fail a step."""
+        if rej is None or r.get("rej") is None:
+            return False
+        d_rej = rej - r["rej"]
+        d_acc = acc - r["acc"] if acc is not None and r.get("acc") is not None else 0
+        if d_rej < self.TUNE_REJ_MIN:
+            return False
+        return d_rej * 100.0 > self.TUNE_REJ_PCT * max(1, d_acc + d_rej)
 
     def tune_round_done(self, now, bad, why, restart):
         t = self.tune

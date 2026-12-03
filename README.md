@@ -249,6 +249,8 @@ python3 /hive/miners/custom/hiveswitch/hiveswitch.py --tune PRL --pl 280
   hashrate no longer rises (power or temperature limit), or after 10 steps. After a failure
   it keeps **one step below** its last stable clock, as a safety margin.
 - The final values then run for the validation time. A GPU failing there goes one more step down.
+- Rejected shares fail a step only from 3 in the step and more than 2 % of its shares: miners
+  count the pool's stale shares as rejected, and one or two of them are normal.
 - `--keep 0` (GPU indexes, e.g. `0,2`, in nvidia-smi order) leaves those GPUs at their starting
   value the whole time: for a card you know is unstable higher. A GPU error on it is reported,
   it is never lowered.

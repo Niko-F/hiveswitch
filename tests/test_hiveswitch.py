@@ -1268,6 +1268,15 @@ class OcTune(unittest.TestCase):
         tu.result([None, None], (), "miner exited")
         self.assertEqual(tu.good, [1875, 1875])
 
+    def test_stale_shares_do_not_fail_a_step(self):
+        d = hs.Daemon.__new__(hs.Daemon)
+        r = {"acc": 100, "rej": 0}
+        self.assertFalse(d.tune_rejects_failed(r, 300, 2))   # 2 stale in 200 shares: normal
+        self.assertFalse(d.tune_rejects_failed(r, 600, 3))   # 3 in 503: 0.6 %
+        self.assertTrue(d.tune_rejects_failed(r, 140, 3))    # 3 in 43: 7 %
+        self.assertFalse(d.tune_rejects_failed({"acc": None, "rej": None}, 140, 5))
+        self.assertTrue(d.tune_rejects_failed({"acc": None, "rej": 0}, None, 3))  # no accepted count
+
     def test_request_tune_keep(self):
         d = hs.Daemon.__new__(hs.Daemon)
         d.coins = {"PRL": {"algo": "pearlhash"}}
