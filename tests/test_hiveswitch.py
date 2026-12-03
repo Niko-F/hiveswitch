@@ -135,6 +135,11 @@ class BuildCoins(unittest.TestCase):
         with self.assertRaises(hs.HiveSwitchError):
             hs.build_coins(cfg, "Rig2")
 
+    def test_unknown_miner_skips_the_coin(self):
+        cfg = {"flight_sheet": self.FS, "meta_coin": "PRL",
+               "extra": hs.parse_simple_config("QUANTUS fee=3 miner=newminer")}
+        self.assertEqual(sorted(hs.build_coins(cfg, "Rig2")), ["PRL"])  # still mines PRL
+
     def test_errors(self):
         with self.assertRaises(hs.HiveSwitchError):
             hs.build_coins({"flight_sheet": {"url": "u", "user": "w", "algo": "unknownalgo"}, "extra": {}}, None)

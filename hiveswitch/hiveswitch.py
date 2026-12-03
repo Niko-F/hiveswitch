@@ -1087,14 +1087,20 @@ def build_coins(cfg, worker):
                 and substitute(c.get("user") or "", worker) == substitute(fs_coin["user"] or "", worker)]
         if not same and (fs_coin["url"] or not coins):
             coins[fs_key] = fs_coin
-    for key, c in coins.items():
+    skipped = []
+    for key, c in list(coins.items()):
         algo = (c.get("algo") or "").lower()
         if not c.get("miner"):
             c["miner"] = pick_miner(algo, c.get("url") or "")
             c["miner_auto"] = True
         if c["miner"] not in MINERS:
-            raise HiveSwitchError("coin %s: unknown or missing miner %r (known: %s)"
-                                  % (key, c.get("miner"), ", ".join(sorted(MINERS))))
+            # skipped, not fatal: a config written for a newer version must not stop all mining
+            why = "coin %s: unknown or missing miner %r (known: %s)" % (key, c.get("miner"), ", ".join(sorted(MINERS)))
+            if c.get("miner"):
+                why += "; this hiveswitch version may be older than the config"
+            skipped.append(why)
+            del coins[key]
+            continue
         for field in ("url", "user"):
             if not c.get(field):
                 raise HiveSwitchError("coin %s: missing %r" % (key, field))
@@ -1114,6 +1120,11 @@ def build_coins(cfg, worker):
         if c.get("miner_fee_pct") is not None:
             c["miner_fee_pct"] = float(c["miner_fee_pct"])
         c["key"] = key
+    if skipped and not coins:
+        raise HiveSwitchError(skipped[0])
+    for why in skipped:
+        log.warning("Extra config: %s, skipped", why)
+        hive_message("warning", "hiveswitch: %s, skipped" % why)
     return coins
 
 
