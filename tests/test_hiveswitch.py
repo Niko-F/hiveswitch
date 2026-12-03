@@ -707,6 +707,50 @@ class Overclock(unittest.TestCase):
         with self.assertRaises(hs.HiveSwitchError):
             hs.oc_commands({"mem_offset": "high"}, 1)
 
+    def test_gpu_count(self):
+        # nvtool 1.8.8 on rig2 (the last word is "#3:", read as 0 GPU before 1.0.4: per-GPU OC skipped)
+        out = "HiveOS NVtool 1.8.8\nGPU count: 4\nDEVICE #0:\nDEVICE #1:\nDEVICE #2:\nDEVICE #3:\n"
+        self.assertEqual(hs.parse_gpu_count(out), 4)
+        self.assertEqual(hs.parse_gpu_count("3\n"), 3)
+        self.assertEqual(hs.parse_gpu_count(""), 0)
+        self.assertEqual(hs.parse_gpu_count("error: no driver"), 0)
+
+    def test_apply_per_gpu(self):
+        saved = hs.shutil.which, hs.subprocess.run
+        runs = []
+
+        class R:
+            def __init__(self, out=""):
+                self.returncode, self.stdout, self.stderr = 0, out, ""
+
+        def run(cmd, **kw):
+            runs.append(cmd)
+            if "--gpucount" in cmd:
+                return R(self.gpucount)
+            if cmd[1:] == ["-L"]:
+                return R("")
+            return R()
+        try:
+            hs.shutil.which = lambda name: "/usr/bin/" + name
+            hs.subprocess.run = run
+            self.gpucount = "HiveOS NVtool 1.8.8\nGPU count: 4\nDEVICE #0:\nDEVICE #1:\nDEVICE #2:\nDEVICE #3:\n"
+            oc = {"core_offset": "180", "core_lock": "1860 1875 1875 1875", "mem_lock": "810", "pl": "280"}
+            self.assertTrue(hs.apply_oc(oc, "pearlhash"))
+            sets = [c for c in runs if "--setcore" in c]
+            self.assertEqual([c[c.index("-i") + 1] for c in sets], ["0", "1", "2", "3"])
+            self.assertEqual([c[c.index("--setcore") + 1] for c in sets], ["1860", "1875", "1875", "1875"])
+            runs.clear()
+            self.gpucount = ""  # count unknown: nothing applied, and it says so
+            with self.assertLogs(hs.log, "WARNING") as cm:
+                self.assertFalse(hs.apply_oc(oc, "pearlhash"))
+            self.assertIn("per-GPU OC NOT applied", cm.output[0])
+            self.assertFalse([c for c in runs if "--setcore" in c])
+            runs.clear()
+            self.assertTrue(hs.apply_oc({"core_lock": "1860", "pl": "280"}, "one value"))  # no count needed
+            self.assertFalse([c for c in runs if "--gpucount" in c])
+        finally:
+            hs.shutil.which, hs.subprocess.run = saved
+
 
 class DaemonOverclock(unittest.TestCase):
     def setUp(self):
@@ -1534,6 +1578,20 @@ class NotifyOptions(unittest.TestCase):
         d.announce_daily(day + 2 * 86400 + 8 * 3600 + 300, revs, None, None)
         self.assertEqual(self.msgs[-1], "hiveswitch daily: mining PRL 0.00012359 BTC/day | #1 PRL 0.00012359 "
                                         "BTC/day, #2 QUANTUS 0.00011500 BTC/day (-7%), #3 RVN 0.00001000 BTC/day (-92%)")
+
+    def test_daily_waits_for_the_coin_measured(self):
+        d = self.d
+        d.notify = dict(hs.NOTIFY_DEFAULTS, daily=(8, 0))
+        day = time.mktime((2026, 12, 3, 0, 0, 0, 0, 0, -1))
+        revs = {"QUANTUS": 0.000115, "RVN": 0.00001}  # PRL mined, measured again after an OC change
+        d.announce_daily(day + 8 * 3600 + 60, revs, 50000.0, "PRL")
+        self.assertEqual(self.msgs, [])  # would show QUANTUS as #1 while mining PRL: wait
+        d.announce_daily(day + 8 * 3600 + 35 * 60, dict(revs, PRL=0.00012359), 50000.0, "PRL")
+        self.assertTrue(self.msgs[0].startswith("hiveswitch daily: mining PRL 6.18$/day | #1 PRL"))
+        # still not measured near the end of the 3 h window: sent anyway, saying so
+        d.state.pop("daily_sent")
+        d.announce_daily(day + 10 * 3600 + 55 * 60, revs, 50000.0, "PRL")
+        self.assertTrue(self.msgs[1].startswith("hiveswitch daily: mining PRL (measuring, not ranked) | #1 QUANTUS"))
 
 
 class KryptexWorker(unittest.TestCase):

@@ -1393,19 +1393,49 @@ def oc_label(oc):
     return ", ".join("%s %s" % (name, v) for name, v in norm.items() if v != "0")
 
 
+def parse_gpu_count(text):
+    """GPU count from `nvtool --gpucount`. nvtool 1.8.8 prints 'HiveOS NVtool 1.8.8', 'GPU count: 4'
+    then one 'DEVICE #n:' line per GPU; a bare number is accepted too. 0 if not found."""
+    m = re.search(r"GPU count:\s*(\d+)", text or "")
+    if m:
+        return int(m.group(1))
+    words = (text or "").split()
+    return int(words[0]) if len(words) == 1 and words[0].isdigit() else 0
+
+
+def gpu_count(nvtool):
+    """Number of NVIDIA GPUs: nvtool --gpucount, else the 'GPU n:' lines of nvidia-smi -L. 0 if unknown."""
+    try:
+        n = parse_gpu_count(subprocess.run([nvtool, "--gpucount"], capture_output=True, text=True,
+                                           timeout=20).stdout)
+        if n:
+            return n
+    except Exception:
+        pass
+    smi = shutil.which("nvidia-smi")
+    try:
+        out = subprocess.run([smi, "-L"], capture_output=True, text=True, timeout=20).stdout if smi else ""
+    except Exception:
+        out = ""
+    return len([line for line in out.splitlines() if re.match(r"^GPU \d+:", line)])
+
+
 def apply_oc(oc, label):
     """Apply an OC dict with nvtool. Returns True on success."""
     exe = shutil.which("nvtool")
     if not exe:
         log.warning("OC %s: nvtool not found, OC not changed", label)
         return False
-    try:
-        count = int(subprocess.run([exe, "--gpucount"], capture_output=True, text=True, timeout=20)
-                    .stdout.strip().split()[-1])
-    except Exception:
-        count = 0
+    cmds = oc_commands(oc, 0)
+    if not cmds:  # one value per GPU: the commands need the GPU count
+        count = gpu_count(exe)
+        cmds = oc_commands(oc, count)
+        if not cmds:
+            log.warning("OC %s: GPU count unknown (nvtool --gpucount, nvidia-smi -L), per-GPU OC NOT applied: %s",
+                        label, oc_label(oc))
+            return False
     ok = True
-    for cmd in oc_commands(oc, count):
+    for cmd in cmds:
         r = subprocess.run([exe, "--quiet"] + cmd, capture_output=True, text=True, timeout=60)
         if r.returncode != 0:
             ok = False
@@ -2232,6 +2262,8 @@ class Daemon(object):
         head = "mining %s" % (mining or "nothing")
         if mining in revs:
             head += " " + self.units.money(revs[mining], price)
+        elif mining in self.coins:
+            head += " (measuring, not ranked)"
         # what the rig earned over the last 24 h: each hour's coin mined, at that hour's profitability
         fiat = self.units.unit in FIATS
         got = [e["btc"][e["mining"]] * (e["usd"] if fiat else 1) for e in self.state.get("profit_hist") or []
@@ -2252,6 +2284,9 @@ class Daemon(object):
         day = time.strftime("%Y-%m-%d", lt)
         if late < 0 or late >= self.DAILY_LATE_SEC or self.state.get("daily_sent") == day:
             return
+        if (current in self.coins and current not in revs
+                and late < self.DAILY_LATE_SEC - 2 * self.EVAL_SEC):
+            return  # the coin mined is measured again (new OC, ~30 min): wait for its profit
         self.state["daily_sent"] = day
         text = self.daily_text(now, revs, price, current)
         log.info("daily ranking: %s", text)
