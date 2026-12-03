@@ -2327,8 +2327,29 @@ class Daemon(object):
     NEW_COIN_TOP = 10              # WhatToMine top N watched for coins missing from the config
     NEW_COIN_REMIND_SEC = 30 * 86400
 
+    NEW_COIN_FEE_PCT = 1.0  # pool fee assumed for a coin that is not in the config (estimates)
+
+    def rig_algo_rates(self):
+        """{WhatToMine algorithm: {"hs", "key", "algo", "w"}}: the hashrate of this rig on each algo
+        it mines, from the coins of the config (measured, or hashrate= in Extra config)."""
+        out = {}
+        for key, c in self.coins.items():
+            walgo = WTM_ALGOS.get((c.get("algo") or "").lower())
+            if c.get("source") == "zpool" or not walgo:
+                continue
+            hs = self.hashrate(key)
+            if hs and (walgo not in out or hs > out[walgo]["hs"]):
+                out[walgo] = {"hs": hs, "key": key, "algo": c["algo"].lower(), "w": self.watts(key)}
+        return out
+
     def new_coins(self):
-        """WhatToMine top coins missing from the config (see wtm_top_unknown), [] without data."""
+        """Coins missing from the config worth a look, [] without WhatToMine data, as dicts
+        {"kind", "rank", "name", "e", "algo", ...}:
+        - kind "rig": a WhatToMine coin of an algo this rig already mines, its profit estimated with
+          the rig's own hashrate on that algo ("btc", net BTC/day; "from": the coin measured), when
+          it would be in the top NEW_COIN_TOP of the rig's coins (configured + estimated);
+        - kind "wtm": in WhatToMine's top NEW_COIN_TOP (its reference rig) and of an algo the rig
+          has not measured, so no estimate for this rig ("algo" None: no supported miner)."""
         wtm = getattr(self, "wtm", None)
         if not wtm:
             return []
@@ -2336,28 +2357,63 @@ class Daemon(object):
         for key, c in self.coins.items():  # coins without a hashrate yet are configured too
             e = find_wtm_coin(wtm, key, c) if c.get("source") != "zpool" else None
             known.update(n for n, v in wtm.items() if v is e)
-        return wtm_top_unknown(wtm, known, self.NEW_COIN_TOP)
+        rates = self.rig_algo_rates()
+        r = self.ranking or {}
+        price = r.get("btc_usd")
+        est = []
+        for name, e in wtm.items():
+            rate = rates.get(str(e.get("algorithm", "")).lower())
+            if name in known or not rate or e.get("lagging"):
+                continue
+            res = daily_revenue(e, rate["hs"], self.NEW_COIN_FEE_PCT)
+            if not res or res[1] <= 0:
+                continue
+            btc = res[1]
+            if self.power_cost and price and rate["w"]:
+                btc -= power_cost_btc(rate["w"], self.power_cost, price)
+            est.append((btc, name, e, rate))
+        values = list((r.get("revs") or {}).values()) + [x[0] for x in est]
+        rows = []
+        for btc, name, e, rate in sorted(est, key=lambda x: -x[0]):
+            rank = 1 + sum(1 for v in values if v > btc)
+            if rank <= self.NEW_COIN_TOP:
+                rows.append({"kind": "rig", "rank": rank, "name": name, "e": e, "algo": rate["algo"],
+                             "btc": btc, "from": rate["key"]})
+        for rank, name, e, algo in wtm_top_unknown(wtm, known, self.NEW_COIN_TOP):
+            if str(e.get("algorithm", "")).lower() not in rates:  # else estimated above, with your hashrate
+                rows.append({"kind": "wtm", "rank": rank, "name": name, "e": e, "algo": algo})
+        return rows
 
     def new_coin_line(self, row):
-        rank, name, e, algo = row
+        e, algo, tag = row["e"], row["algo"], row["e"].get("tag") or row["name"]
+        if row["kind"] == "rig":
+            return "#%d %s ~%s (%s, your %s hashrate)" % (
+                row["rank"], tag, self.units.money(row["btc"], (self.ranking or {}).get("btc_usd")), algo, row["from"])
         how = "%s with %s" % (algo, pick_miner(algo)) if algo else "no supported miner"
-        return "#%d %s (%s)%s" % (rank, e.get("tag") or name, how, ", data lagging" if e.get("lagging") else "")
+        return "#%d %s (%s)%s" % (row["rank"], tag, how, ", data lagging" if e.get("lagging") else "")
 
     def announce_new_coins(self, now, price=None):
-        """HiveOS message when a coin that hiveswitch can mine enters WhatToMine's top 10 and is
-        not in the config; once per coin, again after 30 days if it is still there."""
+        """HiveOS message when a coin hiveswitch can mine and not in the config would be in the
+        top 10 of your coins (estimated with your hashrate on its algo), or, for an algo you have
+        not measured, is in WhatToMine's top 10; once per coin, again after 30 days if still there."""
         done = self.state.setdefault("new_coins_announced", {})
-        rows = [r for r in self.new_coins() if r[3] and now - done.get(r[1], 0) >= self.NEW_COIN_REMIND_SEC]
+        rows = [r for r in self.new_coins() if r["algo"] and now - done.get(r["name"], 0) >= self.NEW_COIN_REMIND_SEC]
         if not rows:
             return
         for r in rows:
-            done[r[1]] = now
-        lines = [self.new_coin_line(r) for r in rows]
-        log.info("WhatToMine top %d, not in your config: %s. To compare it with your coins, add it "
-                 "with a pool and wallet in Extra config, then --bench it", self.NEW_COIN_TOP, "; ".join(lines))
-        short = ", ".join(lines[:5]) + (" and %d more (see /profit)" % (len(lines) - 5) if len(lines) > 5 else "")
+            done[r["name"]] = now
+        parts = []
+        for kind, what in (("rig", "would be in the top %d of your coins (estimate with your hashrate)"),
+                           ("wtm", "in WhatToMine's top %d, algo not measured on your rig")):
+            lines = [self.new_coin_line(r) for r in rows if r["kind"] == kind]
+            if lines:
+                short = ", ".join(lines[:5]) + (" and %d more (see /profit)" % (len(lines) - 5)
+                                                if len(lines) > 5 else "")
+                parts.append("%s: %s" % (what % self.NEW_COIN_TOP, short))
+        log.info("not in your config: %s. To mine one, add it with a pool and wallet in Extra config "
+                 "(and --bench it if its algo is new)", "; ".join(parts))
         if self.notify["new_coin"]:
-            hive_message("info", "hiveswitch: in WhatToMine's top %d, not in your config: %s" % (self.NEW_COIN_TOP, short))
+            hive_message("info", "hiveswitch: not in your config, " + "; ".join(parts))
 
     def record_profit(self, now, revs, price, mining):
         """Keep the first profitability check of each hour (BTC/day of every ranked coin, BTC
@@ -2421,9 +2477,16 @@ class Daemon(object):
         if coin and self.state.get("profit_hist"):
             hist = [""] + self.history_lines(coin) + ["Every hour: --history %s (or /history?coin=%s)" % (coin, coin)]
         new = self.new_coins()
-        if new:
-            hist += ["", "WhatToMine top %d (its reference rig), not in your config:" % self.NEW_COIN_TOP]
-            hist += ["  " + self.new_coin_line(r) for r in new]
+        rig = [r for r in new if r["kind"] == "rig"]
+        ref = [r for r in new if r["kind"] == "wtm"]
+        if rig:
+            hist += ["", "Not in your config, would be in the top %d of your coins (estimated with your hashrate "
+                     "on the same algo, %g %% pool fee):" % (self.NEW_COIN_TOP, self.NEW_COIN_FEE_PCT)]
+            hist += ["  " + self.new_coin_line(r) for r in rig]
+        if ref:
+            hist += ["", "WhatToMine top %d (its reference rig), not in your config, algo not measured on your rig:"
+                     % self.NEW_COIN_TOP]
+            hist += ["  " + self.new_coin_line(r) for r in ref]
         return "\n".join([head] + ranking_lines(r, cur, self.units) + notes + hist) + "\n"
 
     def sample(self):

@@ -310,7 +310,7 @@ from Coinbase, CoinGecko as backup; the developer fee is not deducted). `unit eu
   mined and its profit, `1.0.0 PRL 8.01$/d`, or the most profitable coin when it is another
   one, `1.0.0 XEL bench (top PRL 8.01$/d)`, or `1.0.0 PRL measuring` while the coin mined is
   measured again after an OC change. The miner used is in the log.
-- HiveOS messages tell when the top coin changes, when a coin enters WhatToMine's top 10, and
+- HiveOS messages tell when the top coin changes, when a coin not in your config would earn well, and
   more: see [HiveOS messages](#hiveos-messages).
 - The full ranking, from Hive Shell:
 
@@ -349,12 +349,21 @@ ranking). GPU errors and pool failures are always reported.
 |---|---|---|
 | `top=on` | on | another coin becomes the most profitable: `hiveswitch: top coin RVN 9.20$/day (was PRL 7.90$/day)`. Once, and only when it leads by the switch `threshold` (no message for coins swapping places by a hair). |
 | `switch=on` | on | hiveswitch switches coin: `hiveswitch: PRL -> RVN (...)`. |
-| `new=on` | on | a coin that hiveswitch can mine is in WhatToMine's top 10 but not in your config: `hiveswitch: in WhatToMine's top 10, not in your config: #2 QUANTUS (quantus with srbminer), ...`. Once per coin, again after 30 days if it is still there. The rank is WhatToMine's, for its reference rig: add the coin with a pool and wallet, then `--bench` it to see what it earns on your rig. `/profit` lists them too. |
+| `new=on` | on | a coin not in your config that would earn well on your rig (see below): `hiveswitch: not in your config, would be in the top 10 of your coins (estimate with your hashrate): #2 CLORE ~5.80€/day (kawpow, your RVN hashrate)`. Once per coin, again after 30 days if it is still there. `/profit` lists them too. |
 | `bench=on` | on | a benchmark ended, with its result (see [Benchmarks](#benchmarks)). |
 | `close=5` | off | the second coin comes within 5 % of the top coin: `hiveswitch: QUANTUS is 4.0 % behind PRL (6.75$/day vs 7.03$/day)`. Once per pair of coins, again after the gap went back over twice that. |
 | `daily=08:00` | off | the ranking once a day at that time (the rig's clock; not sent if hiveswitch starts more than 3 h later): `hiveswitch daily: mining PRL 7.03$/day (last 24 h: 7.10$/day) \| #1 PRL 7.03$/day, #2 QUANTUS 6.54$/day (-7%), ...`. *last 24 h* is what the coins mined earned, hour by hour. |
 
 The amounts follow `unit` and `period`.
+
+**Coins not in your config.** hiveswitch reads every coin of WhatToMine. When you already mine
+its algorithm (a coin of your config with a measured hashrate, or `hashrate=`), it estimates
+what that coin would earn **with your hashrate** (and your GPUs' draw with `power_cost`, a 1 %
+pool fee assumed) and ranks it with your coins: it is listed when it would be in your top 10,
+wherever WhatToMine ranks it. A coin of an algorithm you have never measured cannot be estimated
+for your cards: it is listed when it is in WhatToMine's own top 10 (computed for WhatToMine's
+reference rig); add it with a pool and wallet, then `--bench` it to see what it earns on your
+rig. Only coins with a supported miner are announced.
 
 ## Pool failover
 

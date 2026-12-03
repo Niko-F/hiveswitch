@@ -1918,8 +1918,8 @@ class NewCoins(unittest.TestCase):
         hs.hive_message = lambda level, text: self.msgs.append(text)
         hs.has_nvidia = lambda: True
         d = hs.Daemon.__new__(hs.Daemon)
-        d.state, d.child, d.ranking = {}, None, None
-        d.coins = {"PRL": {"algo": "pearlhash"}, "RVN": {"algo": "kawpow"}}
+        d.state, d.child, d.ranking = {"measured": {}}, None, None
+        d.coins = {"PRL": {"algo": "pearlhash", "hashrate_hs": None}, "RVN": {"algo": "kawpow", "hashrate_hs": None}}
         d.wtm, d.wtm_configured = dict(self.WTM), {"Pearl"}  # RVN: no hashrate yet, still configured
         d.NEW_COIN_TOP = 5
         self.d = d
@@ -1928,9 +1928,10 @@ class NewCoins(unittest.TestCase):
         hs.hive_message, hs.has_nvidia = self.saved
 
     def test_top_unknown(self):
-        rows = self.d.new_coins()
-        self.assertEqual([(r[0], r[1], r[3]) for r in rows],
-                         [(2, "Quantus", "quantus"), (3, "EPIC-ProgPow", "progpow_epic"), (4, "Aeternity", None)])
+        rows = self.d.new_coins()  # no hashrate measured yet: WhatToMine's own ranking
+        self.assertEqual([(r["kind"], r["rank"], r["name"], r["algo"]) for r in rows],
+                         [("wtm", 2, "Quantus", "quantus"), ("wtm", 3, "EPIC-ProgPow", "progpow_epic"),
+                          ("wtm", 4, "Aeternity", None)])
         self.assertEqual(self.d.new_coin_line(rows[1]), "#3 EPIC (progpow_epic with srbminer), data lagging")
         self.assertEqual(self.d.new_coin_line(rows[2]), "#4 AE (no supported miner)")
 
@@ -1938,7 +1939,8 @@ class NewCoins(unittest.TestCase):
         d, now = self.d, 1796000000.0
         d.announce_new_coins(now)
         self.assertEqual(len(self.msgs), 1)
-        self.assertIn("#2 QUANTUS (quantus with srbminer)", self.msgs[0])
+        self.assertIn("in WhatToMine's top 5, algo not measured on your rig: #2 QUANTUS (quantus with srbminer)",
+                      self.msgs[0])
         self.assertNotIn("AE", self.msgs[0])  # no miner for it: not announced
         d.announce_new_coins(now + 3600)
         self.assertEqual(len(self.msgs), 1)
@@ -1949,8 +1951,31 @@ class NewCoins(unittest.TestCase):
         d = self.d
         d.ranking = {"t": 0, "revs": {"PRL": 1e-4}, "btc_usd": 60000.0, "hashrates": {}}
         text = d.profit_text()
-        self.assertIn("WhatToMine top 5 (its reference rig), not in your config:", text)
+        self.assertIn("WhatToMine top 5 (its reference rig), not in your config, algo not measured on your rig:", text)
         self.assertIn("#2 QUANTUS", text)
+
+    def test_ranked_with_your_hashrate(self):
+        d = self.d
+        d.coins["RVN"]["hashrate_hs"] = 181e6  # KawPow known on this rig
+        kaw = {"algorithm": "KawPow", "nethash": 1e12, "block_time": 60}
+        d.wtm.update({
+            # WhatToMine's #1 (reference rig) but tiny on yours: not announced
+            "Neox": dict(kaw, tag="NEOX", btc_revenue="0.0001", block_reward=1, exchange_rate=1e-9),
+            # far down WhatToMine's list but #2 on your rig
+            "Clore": dict(kaw, tag="CLORE", btc_revenue="0.000001", block_reward=1000, exchange_rate=1e-7)})
+        d.ranking = {"t": 0, "revs": {"PRL": 1.2e-4, "RVN": 8.7e-6}, "btc_usd": 50000.0, "hashrates": {}}
+        d.NEW_COIN_TOP = 2
+        rows = d.new_coins()
+        self.assertEqual([(r["kind"], r["rank"], r["name"]) for r in rows], [("rig", 2, "Clore")])
+        btc = 181e6 / 1e12 * 86400 / 60 * 1000 * 0.99 * 1e-7  # 1 % pool fee assumed
+        self.assertAlmostEqual(rows[0]["btc"], btc)
+        self.assertEqual(d.new_coin_line(rows[0]), "#2 CLORE ~1.29$/day (kawpow, your RVN hashrate)")
+        d.announce_new_coins(1796000000.0)
+        self.assertEqual(self.msgs, ["hiveswitch: not in your config, would be in the top 2 of your coins "
+                                     "(estimate with your hashrate): #2 CLORE ~1.29$/day (kawpow, your RVN hashrate)"])
+        text = d.profit_text()
+        self.assertIn("Not in your config, would be in the top 2 of your coins", text)
+        self.assertNotIn("NEOX", text)
 
 
 class NetProfit(unittest.TestCase):
