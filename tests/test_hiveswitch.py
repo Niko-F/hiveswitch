@@ -8,6 +8,9 @@ from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "hiveswitch"))
 import hiveswitch as hs  # noqa: E402
 
+# never send a real HiveOS message from the tests (they also run on rigs, where `message` exists)
+hs.hive_message = lambda *a, **k: None
+
 
 class ParseHashrate(unittest.TestCase):
     def test_units(self):
