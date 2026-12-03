@@ -221,6 +221,33 @@ class SrbMiner(unittest.TestCase):
         line = hs.ranking_lines({"revs": out, "detail": d.rev_detail})[1]
         self.assertIn("miner fee 2 %", line)
 
+    def test_forge(self):
+        job = {"algo": "quantus", "url": "stratum+ssl://qtc-eu.kryptex.network:8049", "user": "krx1/Rig2",
+               "pass": "x", "extra_args": []}
+        self.assertEqual(hs.forge_args(job, 40211), [
+            "--algorithm", "quantus", "--pool", "ssl://qtc-eu.kryptex.network:8049", "--wallet", "krx1",
+            "--worker", "Rig2", "--password", "x", "--api-bind", "127.0.0.1:40211", "--oc-keep", "--plain"])
+        tcp = hs.forge_args(dict(job, url="stratum+tcp://de.pearl.herominers.com:1190", user="bc1q"), 1)
+        self.assertEqual(tcp[3], "de.pearl.herominers.com:1190")
+        self.assertNotIn("--worker", tcp)
+        self.assertEqual(hs.pick_miner("quantus", job["url"]), "krig")  # opt-in: miner=forge only
+        self.assertEqual(hs.miner_fee_pct("forge", "quantus", job["url"]), 1.0)
+        self.assertEqual(hs.MINERS["forge"]["env"]("/d/forge-2.1.3/ForgeMiner/2.1.3/forge"),
+                         {"FORGE_CUBIN": "/d/forge-2.1.3/ForgeMiner/2.1.3"})
+        # /summary of ForgeMiner 2.1.3 on rig2 (Quantus, Kryptex), history and unused fields left out
+        summary = {"accepted": 83, "algorithm": "quantus", "hashrate": 1917333977.0703344,
+                   "hashrate_mhs": 1917.3339770703344, "rejected": 0, "stale": 5, "uptime": 927, "power": 692.14,
+                   "version": "2.1.3", "gpus": [
+                       {"accepted": 19, "gpu": 0, "hashrate": 470977943.86196935, "pci_bus": 3, "stale": 1},
+                       {"accepted": 22, "gpu": 1, "hashrate": 481996972.6781299, "pci_bus": 4, "stale": 1},
+                       {"accepted": 23, "gpu": 2, "hashrate": 482186529.7266191, "pci_bus": 34, "stale": 2},
+                       {"accepted": 19, "gpu": 3, "hashrate": 482172530.80361605, "pci_bus": 35, "stale": 1}]}
+        khs, st = hs.parse_forge_stats(summary)
+        self.assertAlmostEqual(khs, 1917333.977, places=2)
+        self.assertEqual(st["ar"], [83, 5])
+        self.assertEqual(st["bus_numbers"], [3, 4, 34, 35])
+        self.assertEqual(st["hs"][0], 470977.944)
+
     def test_legacy_measure_miner(self):
         auto = {"miner_auto": True}
         self.assertEqual(hs.legacy_miner(dict(auto, algo="quantus", miner="krig")), "srbminer")

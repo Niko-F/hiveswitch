@@ -28,11 +28,15 @@ of your coins, and shows the usual stats in HiveOS.
 | [SRBMiner-MULTI](https://github.com/doktor83/SRBMiner-Multi) 3.9.2 | `kawpow`, `xelishashv3`, `progpow_epic`, `progpow_zano`, `evrprogpow`, `firopow`, `meowpow`, `autolykos2`, `etchash`, `ethash`, `fishhash`, `qhash`, `heavyhash`, `blake3_decred`, `phihash`, `oggpow`, `verthash`, `xhash`, `sha256d_csd`, `cryptonight_gpu`, `quantus`, `noid` (+ `pearlhash` if forced) | 0–3% depending on algo |
 | [Rigel](https://github.com/rigelminer/rigel) 1.23.2 (NVIDIA only) | `alephium`, `abelian`, `autolykos2`, `etchash`, `ethash`, `fishhash`, `karlsenhashv2`, `kawpow` (RVN, QUAI, XNA), `nexapow`, `octopus`, `progpowz`, `sha256ton`, `sha3x`, `sha512256d`, `xelishashv3` | 0.7–2% depending on algo |
 | [lolMiner](https://github.com/Lolliedieb/lolMiner-releases) 1.98a | `alephium`, `autolykos2`, `etchash`, `ethash`, `fishhash`, `zelhash` (FLUX), `karlsenhashv2`, `nexapow`, `octopus`, `pyrinhashv2`, `sha512256d` (RXD), `ubqhash`, `sha3x`, `ethashb3` | 0.7–2% depending on algo |
+| [ForgeMiner](https://github.com/0xHashRaptor/ForgeMiner) 2.1.3 (closed source, only with `miner=forge`) | `pearlhash`, `quantus` | 1% |
 
 When several miners support an algo, the first one in this table is used (Rigel is
 skipped on rigs without NVIDIA GPUs, KRig on pools other than Kryptex, where its fee is
 3% or more: SRBMiner mines Pearl and Quantus there for 2%); add `miner=lolminer` (or `rigel`, `srbminer`) to a
-coin line to choose. Miners are downloaded from their official GitHub releases on first use
+coin line to choose. ForgeMiner is used only when chosen: on a 4× RTX 3080 rig it mined Quantus
+on Kryptex at 1.918 GH/s against 1.83 for KRig at the same OC, with ~4% CPU instead of three
+cores busy (`QUANTUS fee=3 miner=forge`); on Pearl it is about even with KRig once its fee is
+counted. Its stale shares count as rejected. Miners are downloaded from their official GitHub releases on first use
 (archive hash checked when pinned) into `/hive/miners/custom/hiveswitch-data/miners/`.
 
 Each miner's developer fee for the algo (from its README; KRig 0% on Kryptex, 3% elsewhere)

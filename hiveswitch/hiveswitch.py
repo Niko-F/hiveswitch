@@ -121,6 +121,23 @@ MINERS = {
         "args": lambda job, port: lolminer_args(job, port),
         "stats": "lolminer",
     },
+    # NVIDIA and AMD, closed source. github.com/0xHashRaptor/ForgeMiner release v2.1.3 (2026-12-01),
+    # asset ForgeMiner-2.1.3.tar.gz (the HiveOS package: ForgeMiner/2.1.3/forge + neb-datasets.bin),
+    # sha256 as published in the release's "Checksums (sha256)" and GitHub's digest; checked on rig2.
+    # Only with miner=forge (opt-in): on rig2, Quantus on Kryptex 1.918 GH/s vs 1.83 for KRig at the
+    # same OC, ~4 % CPU vs ~314 %; Pearl about even once its 1 % fee is counted.
+    "forge": {
+        "version": "2.1.3",
+        "url": "https://github.com/0xHashRaptor/ForgeMiner/releases/download/v{version}/ForgeMiner-{version}.tar.gz",
+        "sha256": "a6f7c7024035717ff300f7bf2f0f4be3342172ce03a1a4b54b709f8c20a52b59",
+        "binary": "forge",
+        "lib_dir": None,
+        "env": lambda binary: {"FORGE_CUBIN": os.path.dirname(binary)},  # as its HiveOS h-run.sh
+        "algos": ["pearlhash", "quantus"],
+        "opt_in": True,
+        "args": lambda job, port: forge_args(job, port),
+        "stats": "forge",
+    },
 }
 
 # Developer fee (%) per miner and algo, from the official READMEs (read 2026-12-03). Deducted
@@ -140,6 +157,8 @@ MINER_FEES = {
     # lolMiner README "Fee %" table (rows Alephium, Autolykos V2, Etchash, Ethash (ETHW), Ironfish,
     # KarlsenV2, Nexa, Octopus, PyrinV2, Radiant, Sha3X, Rethereum); zelhash "1.0 / 1.5" unexplained
     # there: the higher one; ubqhash not listed
+    # ForgeMiner README "DEV FEE": "Pearl 1%   Quantus 1%", same on every pool
+    "forge": {"pearlhash": 1.0, "quantus": 1.0},
     "lolminer": {"alephium": 0.75, "autolykos2": 1.5, "etchash": 0.7, "ethash": 0.7, "fishhash": 1.0,
                  "zelhash": 1.5, "karlsenhashv2": 1.0, "nexapow": 2.0, "octopus": 2.0, "pyrinhashv2": 1.0,
                  "sha512256d": 0.75, "sha3x": 1.0, "ethashb3": 1.0},
@@ -166,6 +185,21 @@ LOLMINER_ALGOS = {"alephium": "ALEPH", "autolykos2": "AUTOLYKOS2", "etchash": "E
                   "fishhash": "FISHHASH", "zelhash": "FLUX", "karlsenhashv2": "KARLSENV2", "nexapow": "NEXA",
                   "octopus": "OCTOPUS", "pyrinhashv2": "PYRINV2", "sha512256d": "RADIANT", "ubqhash": "UBQHASH",
                   "sha3x": "SHA3X", "ethashb3": "ETHASHB3"}
+
+
+def forge_args(job, port):
+    """ForgeMiner 2.1.3 --help: "--algorithm <algo> --pool <host:port> --wallet <addr> [--worker <name>]";
+    TLS with an ssl:// prefix; --oc-keep, or it resets the clocks hiveswitch set when it exits."""
+    host, tls = split_pool_url(job["url"])
+    user = job["user"]
+    worker = None
+    if "/" in user:  # Kryptex "krxXXXX/worker": tested on rig2 as --wallet krxXXXX --worker worker
+        user, worker = user.split("/", 1)
+    args = ["--algorithm", job["algo"], "--pool", ("ssl://" if tls else "") + host, "--wallet", user]
+    if worker:
+        args += ["--worker", worker]
+    return args + ["--password", job.get("pass") or "x", "--api-bind", "127.0.0.1:%d" % port,
+                   "--oc-keep", "--plain"] + job.get("extra_args", [])
 
 
 def rigel_args(job, port):
@@ -258,6 +292,20 @@ def parse_lolminer_stats(d):
             stats["bus_numbers"] = [int(str(w.get("PCIE_Address", "")).split(":")[0]) for w in workers]
     except ValueError:
         pass
+    return total / 1000.0, stats
+
+
+def parse_forge_stats(d):
+    """ForgeMiner GET /summary -> (khs, HiveOS stats). "hashrate" in H/s ("hashrate_mhs" in MH/s),
+    gpus[].pci_bus decimal, "stale" apart from "rejected": counted as rejected here, since a stale
+    share is not paid either (5 stale / 89 in the rig2 test, 0 rejected)."""
+    gpus = d.get("gpus") or []
+    hs = [float(g.get("hashrate") or 0) for g in gpus]
+    total = float(d.get("hashrate") or 0) or sum(hs)
+    stats = {"hs": [round(h / 1000.0, 3) for h in hs], "hs_units": "khs",
+             "ar": [int(d.get("accepted") or 0), int(d.get("rejected") or 0) + int(d.get("stale") or 0)]}
+    if gpus and all(isinstance(g.get("pci_bus"), int) for g in gpus):
+        stats["bus_numbers"] = [g["pci_bus"] for g in gpus]
     return total / 1000.0, stats
 
 
@@ -934,6 +982,7 @@ def pick_miner(algo, url=None):
     another pool (url given and not Kryptex)."""
     return next((name for name, m in MINERS.items() if algo in m["algos"]
                  and not (m.get("nvidia_only") and not has_nvidia())
+                 and not m.get("opt_in")
                  and not (m.get("kryptex_only") and url is not None and not is_kryptex(url))), None)
 
 
@@ -1308,6 +1357,9 @@ def _child_preexec():
         pass
 
 
+STATS_PATHS = {"hiveos": "/hiveos", "srbminer": "/", "rigel": "/", "lolminer": "/", "forge": "/summary"}
+
+
 class Child(object):
     """A running miner process."""
 
@@ -1320,6 +1372,8 @@ class Child(object):
         lib = os.path.join(os.path.dirname(binary), self.adapter.get("lib_dir") or "")
         if self.adapter.get("lib_dir") and os.path.isdir(lib):
             env["LD_LIBRARY_PATH"] = lib + os.pathsep + env.get("LD_LIBRARY_PATH", "")
+        if self.adapter.get("env"):
+            env.update(self.adapter["env"](binary))
         log.info("starting %s for %s: %s", coin["miner"], coin["key"], " ".join(redact(cmd)))
         kwargs = {"preexec_fn": _child_preexec} if os.name == "posix" else {}
         self.proc = subprocess.Popen(cmd, cwd=os.path.dirname(binary), env=env, **kwargs)
@@ -1349,7 +1403,7 @@ class Child(object):
 
     def raw_stats(self):
         """The miner's own API answer (for diagnostics), or None."""
-        path = {"hiveos": "/hiveos", "srbminer": "/", "rigel": "/", "lolminer": "/"}.get(self.adapter["stats"])
+        path = STATS_PATHS.get(self.adapter["stats"])
         try:
             return http_get_json("http://127.0.0.1:%d%s" % (self.port, path), timeout=3) if path else None
         except Exception:
@@ -1364,10 +1418,11 @@ class Child(object):
             except Exception:
                 return 0.0, None
         parser = {"srbminer": parse_srb_stats, "rigel": parse_rigel_stats,
-                  "lolminer": parse_lolminer_stats}.get(self.adapter["stats"])
+                  "lolminer": parse_lolminer_stats, "forge": parse_forge_stats}.get(self.adapter["stats"])
         if parser:
             try:
-                return parser(http_get_json("http://127.0.0.1:%d/" % self.port, timeout=3))
+                return parser(http_get_json("http://127.0.0.1:%d%s" % (self.port, STATS_PATHS[self.adapter["stats"]]),
+                                            timeout=3))
             except Exception:
                 return 0.0, None
         return 0.0, None
