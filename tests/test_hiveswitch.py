@@ -237,8 +237,9 @@ class SrbMiner(unittest.TestCase):
         self.assertNotIn("--worker", tcp)
         self.assertEqual(hs.pick_miner("quantus", job["url"]), "krig")  # opt-in: miner=forge only
         self.assertEqual(hs.miner_fee_pct("forge", "quantus", job["url"]), 1.0)
-        self.assertEqual(hs.MINERS["forge"]["env"]("/d/forge-2.1.3/ForgeMiner/2.1.3/forge"),
-                         {"FORGE_CUBIN": "/d/forge-2.1.3/ForgeMiner/2.1.3"})
+        env = hs.MINERS["forge"]["env"]("/d/forge-2.1.3/ForgeMiner/2.1.3/forge")
+        self.assertEqual(env["FORGE_CUBIN"], "/d/forge-2.1.3/ForgeMiner/2.1.3")
+        self.assertIn("nvidia-smi", env["FORGE_SMI"])
         # /summary of ForgeMiner 2.1.3 on rig2 (Quantus, Kryptex), history and unused fields left out
         summary = {"accepted": 83, "algorithm": "quantus", "hashrate": 1917333977.0703344,
                    "hashrate_mhs": 1917.3339770703344, "rejected": 0, "stale": 5, "uptime": 927, "power": 692.14,
@@ -252,6 +253,15 @@ class SrbMiner(unittest.TestCase):
         self.assertEqual(st["ar"], [83, 5])
         self.assertEqual(st["bus_numbers"], [3, 4, 34, 35])
         self.assertEqual(st["hs"][0], 470977.944)
+
+    def test_strip_ansi(self):
+        self.assertEqual(hs.strip_ansi("\x1b[r\x1b[?25h\x1b[0040;1H2026-12-03 15:08:38,428 hiveswitch INFO OC"),
+                         "2026-12-03 15:08:38,428 hiveswitch INFO OC")
+        self.assertEqual(hs.strip_ansi("\x1b[32m[OK]\x1b[0m Connected"), "[OK] Connected")
+        import io
+        out = io.StringIO()
+        hs.copy_output(io.BytesIO(b"\x1b[1mGPU3  share accepted\x1b[0m\r\n\x1b[?25h\n"), out)
+        self.assertEqual(out.getvalue(), "GPU3  share accepted\n")
 
     def test_legacy_measure_miner(self):
         auto = {"miner_auto": True}

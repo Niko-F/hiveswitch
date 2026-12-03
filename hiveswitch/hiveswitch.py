@@ -132,7 +132,11 @@ MINERS = {
         "sha256": "a6f7c7024035717ff300f7bf2f0f4be3342172ce03a1a4b54b709f8c20a52b59",
         "binary": "forge",
         "lib_dir": None,
-        "env": lambda binary: {"FORGE_CUBIN": os.path.dirname(binary)},  # as its HiveOS h-run.sh
+        # as its HiveOS h-run.sh: FORGE_SMI, "under the miner screen the spawn env may not resolve
+        # nvidia-smi through PATH, which would report zero for temperatures, clocks, fans and power"
+        "env": lambda binary: {"FORGE_CUBIN": os.path.dirname(binary),
+                               "FORGE_SMI": shutil.which("nvidia-smi") or "/usr/bin/nvidia-smi"},
+        "strip_ansi": True,  # its terminal-restore codes reach the log even with --plain
         "algos": ["pearlhash", "quantus"],
         "opt_in": True,
         "args": lambda job, port: forge_args(job, port),
@@ -1338,6 +1342,8 @@ def ensure_miner(name):
     digest = download_file(url, archive, m["sha256"])
     if not m["sha256"]:
         log.warning("%s: sha256 not pinned, downloaded archive sha256=%s", name, digest)
+    else:
+        log.info("%s archive sha256 OK (%s)", name, digest)
     tmp = dest + ".tmp"
     shutil.rmtree(tmp, ignore_errors=True)
     os.makedirs(tmp)
@@ -1368,6 +1374,26 @@ def _child_preexec():
         pass
 
 
+ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[()][0-9A-Za-z]|[@-Z\\-_])")
+
+
+def strip_ansi(text):
+    """Terminal escape sequences out of a miner's output line."""
+    return ANSI_RE.sub("", text)
+
+
+def copy_output(src, dst):
+    """Copy a child's output to ours without escape codes, line by line, until it closes."""
+    try:
+        for raw in iter(src.readline, b""):
+            line = strip_ansi(raw.decode("utf-8", "replace")).replace("\r", "")
+            if line.strip():
+                dst.write(line if line.endswith("\n") else line + "\n")
+                dst.flush()
+    except (OSError, ValueError):
+        pass
+
+
 STATS_PATHS = {"hiveos": "/hiveos", "srbminer": "/", "rigel": "/", "lolminer": "/", "forge": "/summary"}
 
 
@@ -1387,7 +1413,11 @@ class Child(object):
             env.update(self.adapter["env"](binary))
         log.info("starting %s for %s: %s", coin["miner"], coin["key"], " ".join(redact(cmd)))
         kwargs = {"preexec_fn": _child_preexec} if os.name == "posix" else {}
+        if self.adapter.get("strip_ansi"):
+            kwargs.update(stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.proc = subprocess.Popen(cmd, cwd=os.path.dirname(binary), env=env, **kwargs)
+        if self.adapter.get("strip_ansi"):
+            threading.Thread(target=copy_output, args=(self.proc.stdout, sys.stdout), daemon=True).start()
         self.started = time.time()
 
     def alive(self):
