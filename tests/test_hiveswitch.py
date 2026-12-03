@@ -3,6 +3,7 @@ import sys
 import json
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "hiveswitch"))
 import hiveswitch as hs  # noqa: E402
@@ -205,6 +206,14 @@ class SrbMiner(unittest.TestCase):
         self.assertEqual(hs.legacy_miner(dict(auto, algo="quantus", miner="krig")), "srbminer")
         self.assertEqual(hs.legacy_miner(dict(auto, algo="pearlhash", miner="srbminer")), "krig")
         self.assertEqual(hs.legacy_miner({"algo": "quantus", "miner": "krig"}), "krig")  # miner= forced
+        cfg = {"flight_sheet": {"url": "stratum+ssl://prl-eu.kryptex.network:8048", "user": "krx1/w",
+                                "algo": "pearlhash"}, "meta_coin": "PRL",
+               "extra": hs.parse_simple_config("QUANTUS fee=3; RVN")}
+        with mock.patch.object(hs, "has_nvidia", return_value=True):
+            coins = hs.build_coins(cfg, "w")
+        self.assertEqual(hs.legacy_miner(coins["QUANTUS"]), "srbminer")  # rig2: was stamped krig
+        self.assertEqual(hs.legacy_miner(coins["PRL"]), "krig")
+        self.assertEqual(hs.legacy_miner(coins["RVN"]), coins["RVN"]["miner"])  # table miner before too
 
 
 class FindWtmCoin(unittest.TestCase):

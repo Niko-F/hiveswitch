@@ -900,8 +900,8 @@ def pick_miner(algo, url=None):
 def legacy_miner(c):
     """The miner a coin had before 1.0.5, for a measurement saved without one: then the first
     miner of MINERS was chosen whatever the pool, and KRig mined Pearl only."""
-    if not c.get("miner_auto"):
-        return c.get("miner")
+    if not c.get("miner_auto") or (c["miner_auto"] == "kryptex" and c.get("miner") != "krig"):
+        return c.get("miner")  # forced, or a Kryptex shortcut's miner (KRig in that table since 1.0.5)
     algo = (c.get("algo") or "").lower()
     return "krig" if algo == "pearlhash" else pick_miner(algo, "")
 
@@ -966,8 +966,8 @@ def build_coins(cfg, worker):
         if key != fs_key and key in KRYPTEX_COINS and not c.get("url"):
             algo, port, host, miner = KRYPTEX_COINS[key]
             c.setdefault("algo", algo)
-            if miner and not (miner == "rigel" and not has_nvidia()):
-                c.setdefault("miner", miner)
+            if miner and not (miner == "rigel" and not has_nvidia()) and not c.get("miner"):
+                c["miner"], c["miner_auto"] = miner, "kryptex"  # the shortcut's miner, not forced
             c["url"] = "stratum+%s://%s.kryptex.network:%d" % ("ssl" if port in KRYPTEX_SSL_PORTS else "tcp",
                                                                host or key.lower(), port)
         if key != fs_key and fs_key != "COIN" and not c.get("url") and not c.get("algo"):
@@ -2878,7 +2878,7 @@ class Daemon(object):
                                                "warmup": b.get("warmup"), "miner": self.coins[key].get("miner")}
             if b.get("watts"):
                 m["w"] = round(median(b["watts"]), 1)
-            if old.get("oc") == m["oc"]:  # same OC: keep the shares counted while mining it
+            if old.get("oc") == m["oc"] and old.get("miner") == m["miner"]:  # keep the shares counted
                 for f in ("acc", "rej"):
                     if f in old:
                         m[f] = old[f]
