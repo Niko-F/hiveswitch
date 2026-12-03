@@ -1251,7 +1251,7 @@ class PoolShortcuts(unittest.TestCase):
         return hs.build_coins({"flight_sheet": self.FS, "meta_coin": "PRL", "extra": hs.parse_extra(text)}, "Rig2")
 
     def test_new_kryptex_coins(self):
-        c = self.coins("QUAI; ERG; CFX; ETHW")
+        c = self.coins("QUAI:0x00a1b2c3; ERG; CFX; ETHW")  # QUAI: own wallet only
         self.assertEqual(c["QUAI"]["url"], "stratum+tcp://quai-kawpow-eu.kryptex.network:7043")
         self.assertEqual(c["QUAI"]["miner"], "rigel")
         self.assertIn("stratum+tcp://quai-kawpow.kryptex.network:7043", c["QUAI"]["urls"])
@@ -1606,6 +1606,36 @@ class KryptexWorker(unittest.TestCase):
         self.assertEqual(c["PRL"]["user"], "krxABC/Rig2")
         self.assertEqual(c["ETC"]["user"], "krxABC/other")  # worker given: kept
         self.assertEqual(c["FIRO"]["user"], "aFIROWALLET")  # other pool: untouched
+
+    def test_quai_needs_a_wallet(self):
+        fs = {"url": "stratum+ssl://prl-eu.kryptex.network:8048", "user": "krxABC", "algo": "pearlhash"}
+        for line in ("QUAI", "QUAI:krxOTHER"):  # Kryptex account: "Invalid login" on the QUAI pool
+            cfg = {"flight_sheet": fs, "meta_coin": "PRL", "extra": hs.parse_extra("RVN\n" + line)}
+            with self.assertLogs(hs.log, "WARNING") as cm:
+                c = hs.build_coins(cfg, "Rig2")
+            self.assertEqual(sorted(c), ["PRL", "RVN"])
+            self.assertIn("QUAI skipped, Kryptex pays QUAI only to your own wallet", cm.output[0])
+            self.assertIn("QUAI:YOUR_QUAI_ADDRESS", cm.output[0])
+        cfg = {"flight_sheet": fs, "meta_coin": "PRL", "extra": hs.parse_extra("QUAI:0x00a1b2c3")}
+        c = hs.build_coins(cfg, "Rig2")
+        self.assertEqual(c["QUAI"]["user"], "0x00a1b2c3/Rig2")
+        self.assertEqual(c["QUAI"]["url"], "stratum+tcp://quai-kawpow-eu.kryptex.network:7043")
+
+
+class BenchFailuresPerPool(unittest.TestCase):
+    def test_new_wallet_starts_again(self):
+        d = hs.Daemon.__new__(hs.Daemon)
+        d.coins = {"QUAI": {"url": "stratum+tcp://quai-kawpow-eu.kryptex.network:7043", "user": "krxABC/Rig2"}}
+        d.state = {}
+        self.assertEqual(d.bench_failed("QUAI", 100), 1)
+        self.assertEqual(d.bench_failed("QUAI", 200), 2)
+        self.assertEqual(d.bench_failures("QUAI"), (2, 200))
+        d.coins["QUAI"]["user"] = "0x00a1b2c3/Rig2"  # wallet fixed: the refused logins do not count
+        self.assertEqual(d.bench_failures("QUAI"), (0, 0))
+        self.assertEqual(d.bench_failed("QUAI", 300), 1)
+        d.state["bench_failed"]["OLD"] = 5  # older format, no pool: still counted
+        d.coins["OLD"] = {}
+        self.assertEqual(d.bench_failures("OLD"), (1, 5))
 
 
 class CoreLockRule(unittest.TestCase):

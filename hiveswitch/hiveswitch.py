@@ -605,6 +605,10 @@ KRYPTEX_COINS = {
     "CFX": ("octopus", 7027, "cfx-eu", None),
     "ETHW": ("ethash", 7034, "ethw-eu", None),
 }
+# Kryptex coins paid only to your own wallet (no auto-convert, so no Kryptex account login).
+# pool.kryptex.com/quai-kawpow, read from rig2 2026-12-03: "Wallet format: wallet/worker" only,
+# "Auto-convert: Coming soon / No"; a krx account gets "Invalid login".
+KRYPTEX_WALLET_ONLY = {"QUAI": "a QUAI wallet address (Kryptex recommends Pelagus Wallet)"}
 # Pools usable as POOL/COIN:wallet in Extra config
 POOL_NAMES = ("kryptex", "zpool")
 
@@ -945,6 +949,12 @@ def build_coins(cfg, worker):
             continue
         if key != fs_key and not c.get("user") and fs_krx and is_kryptex(c.get("url")):
             c["user"], c["pass"] = fs.get("user"), c.get("pass") or fs.get("pass")  # same Kryptex account
+        if (key in KRYPTEX_WALLET_ONLY and is_kryptex(c.get("url"))
+                and str(c.get("user") or "").lower().startswith("krx")):
+            log.warning("Extra config: %s skipped, Kryptex pays %s only to your own wallet, not to a Kryptex "
+                        "account (krx...: \"Invalid login\"). Write '%s:YOUR_%s_ADDRESS', with %s",
+                        key, key, key, key, KRYPTEX_WALLET_ONLY[key])
+            continue
         algo = (c.get("algo") or "").lower()
         if key == fs_key or ((not c.get("url") or not c.get("user")) and algo in ("", fs_algo)):
             for field, value in fs_coin.items():
@@ -1883,6 +1893,9 @@ class Daemon(object):
         self.tune_request = None
         self.check_gpus()
         self.state.pop("benchnow_done", None)  # older versions
+        failed = self.state.get("bench_failed") or {}
+        for k in [k for k in failed if k not in self.coins]:
+            del failed[k]  # coin removed or skipped: a fresh start when it comes back (new wallet, pool)
         self.url_idx = {}            # coin -> index of the pool URL in use
         self.pool_fails = 0          # consecutive pool failovers without a healthy pool
         self.failback_delay = self.FAILBACK_SEC
@@ -2576,12 +2589,19 @@ class Daemon(object):
             self.state.pop("bench_failed", None)
         self.state["gpu_signature"] = sig
 
+    def bench_pool(self, key):
+        c = self.coins.get(key) or {}
+        return "%s %s" % (c.get("url"), c.get("user"))
+
     def bench_failures(self, key):
-        """(count, last time) of the failed benchmarks of a coin in a row."""
+        """(count, last time) of the failed benchmarks of a coin in a row, on its current pool and
+        wallet (a failure on another pool or wallet, e.g. a refused login, does not count)."""
         f = (self.state.get("bench_failed") or {}).get(key)
         if f is None:
             return 0, 0
         if isinstance(f, dict):
+            if f.get("pool") and f["pool"] != self.bench_pool(key):
+                return 0, 0
             return f.get("n", 1), f.get("t", 0)
         return 1, f  # older versions: time of the last failure
 
@@ -2656,7 +2676,7 @@ class Daemon(object):
 
     def bench_failed(self, key, now):
         n = self.bench_failures(key)[0] + 1
-        self.state.setdefault("bench_failed", {})[key] = {"n": n, "t": now}
+        self.state.setdefault("bench_failed", {})[key] = {"n": n, "t": now, "pool": self.bench_pool(key)}
         return n
 
     def request_bench(self, key=None):

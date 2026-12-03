@@ -104,6 +104,10 @@ columns are free.
   ticker alone is enough (`RVN fee=1 core=100 mem=2000 pl=300`); `ERG:krxOTHER` (or
   `kryptex/ERG:krxOTHER`) uses another account. Any other ticker alone is skipped with a
   warning in the log: it needs its algo, pool URL and wallet.
+- `QUAI` is the exception: Kryptex pays it only to your own QUAI wallet (no auto-convert, a
+  `krx...` account gets "Invalid login"), so write `QUAI:YOUR_QUAI_ADDRESS`. A QUAI line with a
+  Kryptex account is skipped with a warning. Kryptex pays QUAI from 100 QUAI, two weeks after the
+  blocks are mined.
 - On Kryptex pools, a bare account (`krxXXXX`, in the flight sheet or Extra config) gets
   `/<rig name>` added, so the pool shows each rig. Other pools: write the worker yourself
   (`WALLET.%WORKER_NAME%`), their formats differ.
