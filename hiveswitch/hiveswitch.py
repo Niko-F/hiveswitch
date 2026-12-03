@@ -30,13 +30,14 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-VERSION = "1.0.3"
+VERSION = "1.0.4"
 USER_AGENT = "hiveswitch/" + VERSION
 WTM_COINS_URL = "https://whattomine.com/coins.json"
 # BTC price in USD, to show profits in $/day (first answering source wins)
-BTC_USD_SOURCES = (
-    ("https://api.coinbase.com/v2/prices/BTC-USD/spot", lambda d: d["data"]["amount"]),
-    ("https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd", lambda d: d["bitcoin"]["usd"]),
+BTC_USD_SOURCES = (  # %(FIAT)s / %(fiat)s: currency code (unit= in Extra config, USD by default)
+    ("https://api.coinbase.com/v2/prices/BTC-%(FIAT)s/spot", lambda d, fiat: d["data"]["amount"]),
+    ("https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=%(fiat)s",
+     lambda d, fiat: d["bitcoin"][fiat]),
 )
 HERE = os.path.dirname(os.path.abspath(__file__))
 # Outside the package dir: HiveOS deletes the package dir when (re)installing it.
@@ -291,11 +292,12 @@ def fmt_hashrate(hs):
     return "%.0f H/s" % hs
 
 
-def fetch_btc_usd():
-    """BTC price in USD, or None if no source answers."""
+def fetch_btc_usd(fiat="usd"):
+    """BTC price in USD (or in another currency: fiat="eur"), or None if no source answers."""
     for url, pick in BTC_USD_SOURCES:
+        url = url % {"FIAT": fiat.upper(), "fiat": fiat.lower()}
         try:
-            price = float(pick(http_get_json(url, timeout=10)))
+            price = float(pick(http_get_json(url, timeout=10), fiat.lower()))
             if price > 0:
                 return price
         except Exception as e:
@@ -313,30 +315,76 @@ def fmt_age(sec):
     return "%d min" % max(1, round(sec / 60))
 
 
-def fmt_usd(usd):
-    return "%.2f$" % usd if abs(usd) >= 0.995 or usd == 0 else "%.3f$" % usd
+# Profit display (unit= and period= in Extra config). Profits are BTC/day inside hiveswitch.
+FIATS = {"usd": "$", "eur": "\u20ac", "gbp": "\u00a3", "chf": " CHF", "cad": " CAD", "aud": " AUD"}
+UNIT_WORDS = dict({k: k for k in FIATS}, **{"$": "usd", "\u20ac": "eur", "\u00a3": "gbp", "dollar": "usd",
+                                            "euro": "eur", "btc": "btc", "sat": "sat", "sats": "sat",
+                                            "satoshi": "sat"})
+PERIODS = {"h": (1 / 24.0, "h", "hour"), "d": (1.0, "d", "day"), "w": (7.0, "w", "week"),
+           "m": (30.0, "mo", "month")}
+PERIOD_WORDS = {"h": "h", "hour": "h", "hourly": "h", "d": "d", "day": "d", "daily": "d", "w": "w",
+                "week": "w", "weekly": "w", "m": "m", "mo": "m", "month": "m", "monthly": "m"}
 
 
-def ranking_lines(ranking, current=None):
+class Units:
+    """How profits are shown: unit usd/eur/gbp/chf/cad/aud (BTC price in that currency), btc or
+    sat; period h/d/w/m (month = 30 days). The fiat currency (USD with btc/sat) is also the
+    currency of power_cost."""
+
+    def __init__(self, unit="usd", period="d"):
+        u = UNIT_WORDS.get(str(unit or "usd").strip().lower())
+        if not u:
+            raise HiveSwitchError("unit %r: expected %s, btc or sat" % (unit, ", ".join(FIATS)))
+        p = PERIOD_WORDS.get(str(period or "d").strip().lower())
+        if not p:
+            raise HiveSwitchError("period %r: expected h, d, w or m (hour, day, week, month)" % period)
+        self.unit, self.period = u, p
+        self.fiat = u if u in FIATS else "usd"
+        self.factor, self.short, self.long = PERIODS[p]
+
+    def fiat_amount(self, v):
+        """An amount in the fiat currency: '7.03$', '0.293\u20ac', '7.03 CHF'."""
+        return ("%.2f" % v if abs(v) >= 0.995 or v == 0 else "%.3f" % v) + FIATS[self.fiat]
+
+    def crypto(self, btc_day, short=False):
+        """'0.00012359 BTC/day', '12359 sat/d'."""
+        v = btc_day * self.factor
+        per = self.short if short else self.long
+        if self.unit == "sat":
+            return "%.0f sat/%s" % (v * 1e8, per)
+        return "%.8f BTC/%s" % (v, per)
+
+    def money(self, btc_day, price, short=False):
+        """Profit in the chosen unit and period: '7.03$/day' (short: '7.03$/d'); in BTC without a price."""
+        if self.unit in FIATS and price:
+            return "%s/%s" % (self.fiat_amount(btc_day * self.factor * price), self.short if short else self.long)
+        return self.crypto(btc_day, short)
+
+
+DEFAULT_UNITS = Units()
+
+
+def ranking_lines(ranking, current=None, units=DEFAULT_UNITS):
     """Text ranking: '#1 PRL 4.12$/day (0.00013782 BTC/day) Hash: 503.10 TH/s'."""
     revs = sorted(ranking["revs"].items(), key=lambda kv: -kv[1])
     price = ranking.get("btc_usd")
     lines = []
     top = revs[0][1] if revs else 0
     width = max([len(k) for k, _ in revs] + [3])
+    fiat = units.unit in FIATS and price
     for i, (key, btc) in enumerate(revs, 1):
-        money = ("%s/day " % fmt_usd(btc * price)) if price else ""
+        money = (units.money(btc, price) + " ") if fiat else ""
         delta = "(%+.0f%%) " % ((btc / top - 1) * 100) if i > 1 and top > 0 else ""
         hs = ranking.get("hashrates", {}).get(key)
-        line = "#%d %-*s %s%s(%.8f BTC/day) Hash: %s" % (i, width, key, money, delta, btc,
-                                                         fmt_hashrate(hs) if hs else "?")
+        line = "#%d %-*s %s%s(%s) Hash: %s" % (i, width, key, money, delta, units.crypto(btc),
+                                               fmt_hashrate(hs) if hs else "?")
         det = (ranking.get("detail") or {}).get(key) or {}
         if det.get("rej"):
             line += ", rejected %.1f %%" % (det["rej"] * 100)
         if det.get("w"):
             line += ", %s%d W" % ("~" if det.get("w_est") else "", det["w"])
             if det.get("power_btc") and price:
-                line += " (-%s)" % fmt_usd(det["power_btc"] * price)
+                line += " (-%s)" % units.fiat_amount(det["power_btc"] * units.factor * price)
         if key == current:
             line += "  <- mining"
         lines.append(line)
@@ -345,13 +393,19 @@ def ranking_lines(ranking, current=None):
     return lines
 
 
-def profit_history_lines(hist, coin, hourly=False):
+def profit_history_lines(hist, coin, hourly=False, units=DEFAULT_UNITS):
     """Text history of a coin's profitability from state["profit_hist"]: one line per day
     (average, change against the day before), and with hourly=True every hour of the last 48 h."""
     rows = [e for e in hist if coin in (e.get("btc") or {})]
     if not rows:
         return ["No history for %s yet (one point per hour)." % coin]
-    out = ["%s profitability, day averages (BTC/day at your hashrate; $ at each hour's BTC price):" % coin]
+    fiat = units.unit in FIATS
+
+    def price(e):  # BTC price of that hour, if it was taken in the currency shown now
+        return e.get("usd") if fiat and e.get("fiat", "usd") == units.fiat else None
+    out = ["%s profitability, day averages (%s at your hashrate%s):" % (
+        coin, units.crypto(0).split(" ", 1)[1],
+        "; %s at each hour's BTC price" % FIATS[units.fiat].strip() if fiat else "")]
     days, order = {}, []
     for e in rows:
         d = time.strftime("%Y-%m-%d", time.localtime(e["t"]))
@@ -363,10 +417,10 @@ def profit_history_lines(hist, coin, hourly=False):
     for d in order:
         es = days[d]
         btc = sum(e["btc"][coin] for e in es) / len(es)
-        usd = [e["btc"][coin] * e["usd"] for e in es if e.get("usd")]
-        money = "%s/day  " % fmt_usd(sum(usd) / len(usd)) if usd else ""
+        vals = [e["btc"][coin] * price(e) for e in es if price(e)]
+        money = "%s  " % units.money(sum(vals) / len(vals), 1.0) if vals else ""
         change = "  %+.1f %% vs day before" % ((btc / prev - 1) * 100) if prev else ""
-        out.append("  %s  %s%.8f BTC/day  (%d h)%s" % (d, money, btc, len(es), change))
+        out.append("  %s  %s%s  (%d h)%s" % (d, money, units.crypto(btc), len(es), change))
         prev = btc
     if hourly:
         out.append("")
@@ -376,10 +430,10 @@ def profit_history_lines(hist, coin, hourly=False):
             if e["t"] < last - 48 * 3600:
                 continue
             v = e["btc"][coin]
-            out.append("  %s  %s%.8f BTC/day%s%s%s" % (
+            out.append("  %s  %s%s%s%s%s" % (
                 time.strftime("%m-%d %H:%M", time.localtime(e["t"])),
-                "%s/day  " % fmt_usd(v * e["usd"]) if e.get("usd") else "", v,
-                "  BTC %d$" % e["usd"] if e.get("usd") else "",
+                "%s  " % units.money(v, price(e)) if price(e) else "", units.crypto(v),
+                "  BTC %d%s" % (price(e), FIATS[units.fiat]) if price(e) else "",
                 "  %s" % fmt_hashrate(e["hs"]) if e.get("hs") and e.get("mining") == coin else "",
                 "  (mining %s)" % e["mining"] if e.get("mining") and e.get("mining") != coin else ""))
     return out
@@ -568,6 +622,48 @@ SWITCH_KEYS = {"threshold": "threshold_pct", "threshold_pct": "threshold_pct", "
                "benchmark": "benchmark", "autobench": "benchmark", "power_cost": "power_cost",
                "electricity": "power_cost", "kwh": "power_cost"}
 BOOL_KEYS = ("auto_update",)
+# HiveOS messages that can be turned off or on (GPU errors and pool failures are always sent)
+NOTIFY_KEYS = {"top": "top", "switch": "switch", "new": "new_coin", "new_coin": "new_coin",
+               "new_coins": "new_coin", "bench": "bench", "benchmark": "bench", "close": "close",
+               "daily": "daily"}
+NOTIFY_DEFAULTS = {"top": True, "switch": True, "new_coin": True, "bench": True, "close": 0.0, "daily": None}
+
+
+def parse_notify(d):
+    """notify options (Extra config) -> {"top", "switch", "new_coin", "bench": bool,
+    "close": percent (0 = off), "daily": (hour, minute) or None}."""
+    out = dict(NOTIFY_DEFAULTS)
+    for k, v in (d or {}).items():
+        name = NOTIFY_KEYS.get(str(k).lower())
+        if not name:
+            raise HiveSwitchError("notify: unknown option %r (known: %s)" % (k, ", ".join(sorted(NOTIFY_KEYS))))
+        if name == "close":
+            txt = str(v).strip().rstrip("%").replace(",", ".")
+            if txt.lower() in ("off", "no", "false", ""):
+                out[name] = 0.0
+                continue
+            try:
+                out[name] = float(txt)
+            except ValueError:
+                raise HiveSwitchError("notify close=%r: expected a percent, e.g. close=5, or off" % v)
+            if not 0 <= out[name] < 100:
+                raise HiveSwitchError("notify close=%r: expected a percent between 0 and 100" % v)
+        elif name == "daily":
+            txt = str(v).strip().lower()
+            if txt in ("off", "no", "false", ""):
+                out[name] = None
+                continue
+            m = re.match(r"^(\d{1,2})(?:[:h](\d{2})?)?$", txt)
+            if not m or int(m.group(1)) > 23 or int(m.group(2) or 0) > 59:
+                raise HiveSwitchError("notify daily=%r: expected a time of the rig's clock, e.g. daily=08:00, "
+                                      "or off" % v)
+            out[name] = (int(m.group(1)), int(m.group(2) or 0))
+        else:
+            try:
+                out[name] = to_bool(v)
+            except ValueError:
+                raise HiveSwitchError("notify %s=%r: expected on or off" % (k, v))
+    return out
 # Automatic benchmarks, from the most discreet to the most precise
 AUTOBENCH_MODES = {
     "off": "no automatic benchmark (--bench COIN from the shell)",
@@ -682,6 +778,24 @@ def parse_simple_config(text):
             oc_targets[pos[0]] = {k: v.replace(",", " ") for k, v in opts(OC_KEYS, "oc").items()}
         elif word == "switch":
             out["switch"].update(opts(SWITCH_KEYS, "switch"))
+        elif word == "notify":
+            notify = out.setdefault("notify", {})
+            for w in pos:  # "notify off": every optional message off, then key=value turns some back on
+                if w.lower() not in ("on", "off"):
+                    raise HiveSwitchError("Extra config, '%s': write 'notify top=on switch=on new=on bench=on "
+                                          "close=5 daily=08:00' (or notify off)" % line)
+                notify.update({k: w.lower() for k in ("top", "switch", "new_coin", "bench")})
+            for k, v in kv.items():
+                if k.lower() not in NOTIFY_KEYS:
+                    raise HiveSwitchError("Extra config, '%s': unknown notify option %r (known: %s)"
+                                          % (line, k, ", ".join(sorted(NOTIFY_KEYS))))
+                notify[NOTIFY_KEYS[k.lower()]] = v
+            parse_notify(notify)  # validates the values
+        elif word.split("=", 1)[0] in ("unit", "period"):
+            name = word.split("=", 1)[0]
+            value = head.split("=", 1)[1] if "=" in head else (pos[0] if pos else kv.get(name, ""))
+            out.setdefault("display", {})[name] = value
+            Units(**out["display"])  # validates the value
         elif word == "zpool":
             raise HiveSwitchError("Extra config, '%s': write 'zpool/RVN:YOUR_RVN_ADDRESS' "
                                   "(or zpool/BTC:..., zpool/LTC:...)" % line)
@@ -1670,7 +1784,9 @@ class Daemon(object):
     TUNE_VALIDATE_SEC = 1800
     TUNE_NO_HASH_SEC = 180
     TUNE_LOCK_CHECK_SEC = 120  # read back the locked clocks every 2 min while measuring
-    power_cost = 0.0           # $/kWh, 0: electricity not deducted (set in __init__)
+    power_cost = 0.0           # per kWh in the fiat of unit= ($ by default), 0: not deducted (set in __init__)
+    units = DEFAULT_UNITS      # profit display (set in __init__)
+    notify = NOTIFY_DEFAULTS   # optional HiveOS messages (set in __init__)
     share_mark = None
     rev_detail = {}
 
@@ -1710,13 +1826,17 @@ class Daemon(object):
         self.in_fee = False
         self.fee_retry_at = 0
         self.autobench = autobench_mode(opts.get("benchmark", "new"))  # automatic benchmarks, see AUTOBENCH_MODES
+        disp = self.cfg["extra"].get("display") or {}
+        self.units = Units(disp.get("unit"), disp.get("period"))  # profit display, fiat of the BTC price
+        self.notify = parse_notify(self.cfg["extra"].get("notify"))
+        cur = FIATS[self.units.fiat].strip()
         try:
-            self.power_cost = float(str(opts.get("power_cost") or 0).replace(",", ".").rstrip("$"))
+            self.power_cost = float(str(opts.get("power_cost") or 0).replace(",", ".").strip().rstrip("$\u20ac\u00a3 "))
         except ValueError:
-            raise HiveSwitchError("power_cost %r: expected the electricity price in $/kWh, e.g. power_cost=0.15"
-                                  % opts.get("power_cost"))
+            raise HiveSwitchError("power_cost %r: expected the electricity price in %s/kWh, e.g. power_cost=0.15"
+                                  % (opts.get("power_cost"), cur))
         if self.power_cost < 0:
-            raise HiveSwitchError("power_cost: must be 0 or more ($/kWh)")
+            raise HiveSwitchError("power_cost: must be 0 or more (%s/kWh)" % cur)
         self.share_mark = None       # (child, accepted, rejected) at the last sample
         self.rev_detail = {}         # last check: per coin gross BTC/day, rejected ratio, watts, power cost
         self.oc_by_algo = {str(k).lower(): v for k, v in (self.cfg["extra"].get("oc") or {}).items()}
@@ -1944,7 +2064,7 @@ class Daemon(object):
         self.state["history"] = hist[-50:]
         save_json(self.state_path, self.state)
         log.info("mining %s (%s)", key, reason)
-        if prev and prev != key:
+        if prev and prev != key and self.notify["switch"]:
             hive_message("info", "hiveswitch: %s -> %s (%s)" % (prev, key, reason))
 
     def evaluate(self):
@@ -1964,11 +2084,17 @@ class Daemon(object):
                             "detail": dict(self.rev_detail)}
             ranked = sorted(revs.items(), key=lambda kv: -kv[1])
             if price:
-                log.info("profit/day: %s (BTC %.0f$)", ", ".join("%s=%s (%.8f BTC)" % (k, fmt_usd(v * price), v)
-                                                                 for k, v in ranked), price)
+                log.info("profit/%s: %s (BTC %.0f%s)", self.units.long, ", ".join(
+                    "%s=%s (%.8f BTC/day)" % (k, self.units.money(v, price).rsplit("/", 1)[0], v)
+                    for k, v in ranked), price, FIATS[self.units.fiat])
             else:
                 log.info("BTC/day: %s", ", ".join("%s=%.8f" % kv for kv in ranked))
             self.announce_top(revs, price)
+            for notice in (self.announce_close, self.announce_daily):
+                try:
+                    notice(time.time(), revs, price, current)
+                except Exception as e:  # a notice must never stop the switching
+                    log.warning("%s: %s", notice.__name__, e)
             self.record_profit(time.time(), revs, price, current)
             try:
                 self.announce_new_coins(time.time(), price)
@@ -2004,7 +2130,7 @@ class Daemon(object):
             parts.append("%d W" % m["w"])
 
         def money(v):
-            return "%s/day" % fmt_usd(v * price) if price else "%.8f BTC/day" % v
+            return self.units.money(v, price)
         if key in revs:
             ranked = sorted(revs, key=lambda k: -revs[k])
             parts.append(money(revs[key]))
@@ -2023,18 +2149,20 @@ class Daemon(object):
                 continue
             text = self.bench_notice(key, revs, price)
             log.info("benchmark result: %s", text)
-            hive_message("info", "hiveswitch: benchmark " + text)
+            if self.notify["bench"]:
+                hive_message("info", "hiveswitch: benchmark " + text)
 
     def btc_price(self):
         """BTC price in USD, refreshed every 15 min; the last known price if the sources fail."""
         price, t = self.btc_usd
         if time.time() - t >= 900:
-            new = fetch_btc_usd()
+            new = fetch_btc_usd(self.units.fiat)
             if new:
                 self.btc_usd = (new, time.time())
                 price = new
             elif price is None:
-                log.warning("BTC price unavailable (Coinbase, CoinGecko): profits shown in BTC only")
+                log.warning("BTC price in %s unavailable (Coinbase, CoinGecko): profits shown in BTC only",
+                            self.units.fiat.upper())
         return price
 
     def announce_top(self, revs, price):
@@ -2054,10 +2182,80 @@ class Daemon(object):
         if old is None:
             return  # first check ever: nothing changed
         def money(v):
-            return "%s/day" % fmt_usd(v * price) if price else "%.8f BTC/day" % v
+            return self.units.money(v, price)
         was = " (was %s %s)" % (old, money(revs[old])) if old in revs else " (was %s)" % old
-        hive_message("info", "hiveswitch: top coin %s %s%s" % (top, money(btc), was))
+        if self.notify["top"]:
+            hive_message("info", "hiveswitch: top coin %s %s%s" % (top, money(btc), was))
         log.info("top coin is now %s%s", top, was)
+
+    CLOSE_REARM = 2.0  # a "close" message again once the gap went back over close x this
+
+    def announce_close(self, now, revs, price, current=None):
+        """notify close=N: HiveOS message when the second coin comes within N % of the top coin.
+        Once per pair of coins until the gap is back over 2 x N (no message for every check)."""
+        pct = self.notify["close"]
+        if not pct or len(revs) < 2:
+            return
+        if current in self.coins and current not in revs:
+            return  # the coin mined is being measured again: the ranking is incomplete
+        (k1, b1), (k2, b2) = sorted(revs.items(), key=lambda kv: -kv[1])[:2]
+        if b1 <= 0:
+            return
+        gap = (1 - b2 / b1) * 100
+        pair = "/".join(sorted((k1, k2)))
+        done = self.state.get("close_announced")
+        if gap > pct * self.CLOSE_REARM or (done and done != pair and gap > pct):
+            self.state.pop("close_announced", None)
+            return
+        if gap > pct or done == pair:
+            return
+        self.state["close_announced"] = pair
+        text = "%s is %.1f %% behind %s (%s vs %s)" % (k2, gap, k1, self.units.money(b2, price),
+                                                       self.units.money(b1, price))
+        log.info("close race: %s", text)
+        hive_message("info", "hiveswitch: " + text)
+
+    DAILY_LATE_SEC = 3 * 3600  # daily ranking: not sent if hiveswitch starts more than 3 h after the time
+    DAILY_MAX_COINS = 6
+
+    def daily_text(self, now, revs, price, current=None):
+        """'mining PRL 7.03$/day (24 h: 7.10$/day) | #1 PRL 7.03$/day, #2 QUANTUS 6.54$/day (-7%), ...'."""
+        ranked = sorted(revs.items(), key=lambda kv: -kv[1])
+        top = ranked[0][1]
+        parts = []
+        for i, (k, v) in enumerate(ranked[:self.DAILY_MAX_COINS], 1):
+            delta = " (%+.0f%%)" % ((v / top - 1) * 100) if i > 1 and top > 0 else ""
+            parts.append("#%d %s %s%s" % (i, k, self.units.money(v, price), delta))
+        if len(ranked) > self.DAILY_MAX_COINS:
+            parts.append("+%d more" % (len(ranked) - self.DAILY_MAX_COINS))
+        mining = current or self.state.get("current")
+        head = "mining %s" % (mining or "nothing")
+        if mining in revs:
+            head += " " + self.units.money(revs[mining], price)
+        # what the rig earned over the last 24 h: each hour's coin mined, at that hour's profitability
+        fiat = self.units.unit in FIATS
+        got = [e["btc"][e["mining"]] * (e["usd"] if fiat else 1) for e in self.state.get("profit_hist") or []
+               if e.get("t", 0) >= now - 86400 and e.get("mining") in (e.get("btc") or {})
+               and (not fiat or (e.get("usd") and e.get("fiat", "usd") == self.units.fiat))]
+        if len(got) >= 12:
+            avg = sum(got) / len(got)
+            head += " (last 24 h: %s)" % (self.units.money(avg, 1.0) if fiat else self.units.crypto(avg))
+        return "%s | %s" % (head, ", ".join(parts))
+
+    def announce_daily(self, now, revs, price, current=None):
+        """notify daily=HH:MM: the ranking as a HiveOS message once a day, at that time of the rig's clock."""
+        at = self.notify["daily"]
+        if not at or not revs:
+            return
+        lt = time.localtime(now)
+        late = (lt.tm_hour * 60 + lt.tm_min - (at[0] * 60 + at[1])) * 60
+        day = time.strftime("%Y-%m-%d", lt)
+        if late < 0 or late >= self.DAILY_LATE_SEC or self.state.get("daily_sent") == day:
+            return
+        self.state["daily_sent"] = day
+        text = self.daily_text(now, revs, price, current)
+        log.info("daily ranking: %s", text)
+        hive_message("info", "hiveswitch daily: " + text)
 
     def top_label(self, current=None):
         """Short profit note for the HiveOS miner line (kept short: a long line pushes the
@@ -2071,7 +2269,8 @@ class Daemon(object):
                 and not (getattr(self, "bench", None) and self.bench["key"] == current)):
             return " measuring"  # another coin would look like the top only because this one has no data
         key, btc = max(r["revs"].items(), key=lambda kv: kv[1])
-        money = "%s/d" % fmt_usd(btc * r["btc_usd"]) if r.get("btc_usd") else ""
+        money = self.units.money(btc, r["btc_usd"], short=True) if r.get("btc_usd") or \
+            self.units.unit not in FIATS else ""
         if key == current:
             return " " + money if money else ""
         return " (top %s%s)" % (key, " " + money if money else "")
@@ -2109,7 +2308,8 @@ class Daemon(object):
         log.info("WhatToMine top %d, not in your config: %s. To compare it with your coins, add it "
                  "with a pool and wallet in Extra config, then --bench it", self.NEW_COIN_TOP, "; ".join(lines))
         short = ", ".join(lines[:5]) + (" and %d more (see /profit)" % (len(lines) - 5) if len(lines) > 5 else "")
-        hive_message("info", "hiveswitch: in WhatToMine's top %d, not in your config: %s" % (self.NEW_COIN_TOP, short))
+        if self.notify["new_coin"]:
+            hive_message("info", "hiveswitch: in WhatToMine's top %d, not in your config: %s" % (self.NEW_COIN_TOP, short))
 
     def record_profit(self, now, revs, price, mining):
         """Keep the first profitability check of each hour (BTC/day of every ranked coin, BTC
@@ -2122,7 +2322,9 @@ class Daemon(object):
         if not mining and self.state.get("current") in self.coins:
             mining = self.state["current"]  # check at startup: the miner is not running yet
         if price:
-            entry["usd"] = round(price)
+            entry["usd"] = round(price)  # BTC price, in USD or in the currency of unit=
+            if self.units.fiat != "usd":
+                entry["fiat"] = self.units.fiat
         if mining:
             entry["mining"] = mining
             hs = self.hashrate(mining)
@@ -2142,7 +2344,7 @@ class Daemon(object):
         return max(r["revs"].items(), key=lambda kv: kv[1])[0] if r and r.get("revs") else None
 
     def history_lines(self, coin, hourly=False):
-        return profit_history_lines(self.state.get("profit_hist") or [], coin, hourly)
+        return profit_history_lines(self.state.get("profit_hist") or [], coin, hourly, self.units)
 
     def history_text(self, coin=None):
         coin = self.history_coin(coin)
@@ -2158,13 +2360,14 @@ class Daemon(object):
         head = "hiveswitch %s - mining %s - checked %s" % (VERSION, cur or "nothing",
                                                           time.strftime("%H:%M", time.localtime(r["t"])))
         if r.get("btc_usd"):
-            head += " - BTC %.0f$" % r["btc_usd"]
+            head += " - BTC %.0f%s" % (r["btc_usd"], FIATS[self.units.fiat])
         notes = ["Pool fees and rejected shares deducted, dev fee (%g %%) not deducted." % DEV_FEE_PCT]
         if self.power_cost:
-            notes.append("Electricity deducted: GPU draw (nvidia-smi) at %g $/kWh; ~ = not measured yet, "
-                         "average of the other coins." % self.power_cost)
+            notes.append("Electricity deducted: GPU draw (nvidia-smi) at %g %s/kWh; ~ = not measured yet, "
+                         "average of the other coins." % (self.power_cost, FIATS[self.units.fiat].strip()))
         else:
-            notes.append("Electricity not deducted (set power_cost=0.15 in Extra config, in $/kWh).")
+            notes.append("Electricity not deducted (set power_cost=0.15 in Extra config, in %s/kWh)."
+                         % FIATS[self.units.fiat].strip())
         hist = []
         coin = self.history_coin()
         if coin and self.state.get("profit_hist"):
@@ -2173,7 +2376,7 @@ class Daemon(object):
         if new:
             hist += ["", "WhatToMine top %d (its reference rig), not in your config:" % self.NEW_COIN_TOP]
             hist += ["  " + self.new_coin_line(r) for r in new]
-        return "\n".join([head] + ranking_lines(r, cur) + notes + hist) + "\n"
+        return "\n".join([head] + ranking_lines(r, cur, self.units) + notes + hist) + "\n"
 
     def sample(self):
         if not self.child or self.tune or time.time() - self.child.started < self.WARMUP_SEC:
@@ -3118,9 +3321,9 @@ def main(argv=None):
         d = Daemon(args.config, args.api_port)
         if args.rank:
             revs = d.revenues()
-            ranking = {"revs": revs, "btc_usd": fetch_btc_usd(), "hashrates": {k: d.hashrate(k) for k in revs},
-                       "skipped": [k for k in d.coins if k not in revs]}
-            print("\n".join(ranking_lines(ranking)))
+            ranking = {"revs": revs, "btc_usd": fetch_btc_usd(d.units.fiat),
+                       "hashrates": {k: d.hashrate(k) for k in revs}, "skipped": [k for k in d.coins if k not in revs]}
+            print("\n".join(ranking_lines(ranking, units=d.units)))
             return 0
         d.run()
         if d.restart_after:

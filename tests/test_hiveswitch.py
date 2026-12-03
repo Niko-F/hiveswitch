@@ -1,5 +1,7 @@
 import os
 import sys
+import json
+import time
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "hiveswitch"))
@@ -1018,6 +1020,19 @@ class DaemonZpool(unittest.TestCase):
     def tearDown(self):
         hs.DATA_DIR, hs.http_get_json, hs.has_nvidia, hs.gpu_signature = self.saved
 
+    def test_notify_and_unit_read_from_config(self):
+        with open(self.cfg) as f:
+            raw = json.load(f)
+        raw["extra"] = "notify switch=off daily=07:30\nunit eur\nperiod h\npower_cost=0,21€"
+        with open(self.cfg, "w") as f:
+            json.dump(raw, f)
+        d = hs.Daemon(self.cfg, 0)
+        self.assertEqual((d.units.unit, d.units.period, d.units.fiat), ("eur", "h", "eur"))
+        self.assertFalse(d.notify["switch"])
+        self.assertTrue(d.notify["top"])
+        self.assertEqual(d.notify["daily"], (7, 30))
+        self.assertAlmostEqual(d.power_cost, 0.21)
+
     def test_zpool_coins_and_revenue(self):
         d = hs.Daemon(self.cfg, 0)
         self.assertEqual(sorted(d.coins), ["PRL", "ZP-FIROPOW", "ZP-KAWPOW"])
@@ -1387,6 +1402,138 @@ class TopAnnounce(unittest.TestCase):
         del d.coins["RVN"]  # RVN removed from the config
         d.announce_top({"ETC": 0.1, "PRL": 0.05}, None)
         self.assertEqual(self.msgs[-1], "hiveswitch: top coin ETC 0.10000000 BTC/day (was RVN)")
+
+    def test_top_message_off(self):
+        d = self.d
+        d.notify = dict(hs.NOTIFY_DEFAULTS, top=False)
+        d.announce_top({"PRL": 1.0, "RVN": 0.5}, 10.0)
+        d.announce_top({"PRL": 1.0, "RVN": 1.2}, 10.0)
+        self.assertEqual(self.msgs, [])
+        self.assertEqual(d.state["top_announced"], "RVN")  # followed anyway: no stale message if turned on
+
+
+class Units(unittest.TestCase):
+    def test_money(self):
+        u = hs.Units()
+        self.assertEqual(u.money(0.00012359, 56910.0), "7.03$/day")
+        self.assertEqual(u.money(0.00012359, 56910.0, short=True), "7.03$/d")
+        self.assertEqual(u.money(0.00012359, None), "0.00012359 BTC/day")
+        u = hs.Units("eur", "month")
+        self.assertEqual(u.fiat, "eur")
+        self.assertEqual(u.money(0.00012359, 50000.0), "185.38€/month")
+        self.assertEqual(u.money(0.00012359, 50000.0, short=True), "185.38€/mo")
+        self.assertEqual(hs.Units("€", "h").money(0.00012359, 50000.0), "0.257€/hour")
+        self.assertEqual(hs.Units("chf").money(0.0002, 50000.0), "10.00 CHF/day")
+        u = hs.Units("sat", "d")
+        self.assertEqual(u.fiat, "usd")
+        self.assertEqual(u.money(0.00012359, 56910.0, short=True), "12359 sat/d")
+        self.assertEqual(hs.Units("btc", "w").money(0.0001, 56910.0), "0.00070000 BTC/week")
+        for bad in (("xyz", "d"), ("usd", "year")):
+            with self.assertRaises(hs.HiveSwitchError):
+                hs.Units(*bad)
+
+    def test_ranking_lines(self):
+        rank = dict(ProfitDisplay.RANK, btc_usd=50000.0)
+        lines = hs.ranking_lines(rank, "PRL", hs.Units("eur", "m"))
+        self.assertEqual(lines[0], "#1 PRL 206.73€/month (0.00413460 BTC/month) Hash: 503.10 TH/s  <- mining")
+        lines = hs.ranking_lines(rank, None, hs.Units("sat"))
+        self.assertEqual(lines[1], "#2 RVN (-94%) (895 sat/day) Hash: 181.20 MH/s")
+
+    def test_btc_price_in_eur(self):
+        saved, urls = hs.http_get_json, []
+
+        def fake(url, timeout=20):
+            urls.append(url)
+            if "coinbase" in url:
+                raise OSError("down")
+            return {"bitcoin": {"eur": 49000.0}}
+        try:
+            hs.http_get_json = fake
+            self.assertEqual(hs.fetch_btc_usd("eur"), 49000.0)
+        finally:
+            hs.http_get_json = saved
+        self.assertEqual(urls, ["https://api.coinbase.com/v2/prices/BTC-EUR/spot",
+                                "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=eur"])
+
+    def test_history_in_eur(self):
+        hist = [{"t": 1e9, "btc": {"PRL": 0.0001}, "usd": 50000, "fiat": "eur"},
+                {"t": 1e9 + 3600, "btc": {"PRL": 0.0001}, "usd": 60000}]  # price in USD: not shown in EUR
+        lines = hs.profit_history_lines(hist, "PRL", units=hs.Units("eur"))
+        self.assertIn("5.00€/day  0.00010000 BTC/day  (2 h)", "\n".join(lines))
+        lines = hs.profit_history_lines(hist, "PRL")
+        self.assertIn("6.00$/day  0.00010000 BTC/day  (2 h)", "\n".join(lines))
+
+
+class NotifyOptions(unittest.TestCase):
+    def setUp(self):
+        self.saved = hs.hive_message
+        self.msgs = []
+        hs.hive_message = lambda level, text: self.msgs.append(text)
+        d = hs.Daemon.__new__(hs.Daemon)
+        d.coins = {"PRL": {}, "QUANTUS": {}, "RVN": {}}
+        d.state = {}
+        self.d = d
+
+    def tearDown(self):
+        hs.hive_message = self.saved
+
+    def test_config(self):
+        cfg = hs.parse_simple_config("notify off top=on close=5% daily=8:30\nunit eur\nperiod=month")
+        self.assertEqual(cfg["display"], {"unit": "eur", "period": "month"})
+        n = hs.parse_notify(cfg["notify"])
+        self.assertEqual(n, {"top": True, "switch": False, "new_coin": False, "bench": False,
+                             "close": 5.0, "daily": (8, 30)})
+        self.assertEqual(hs.parse_notify(None), hs.NOTIFY_DEFAULTS)
+        self.assertEqual(hs.parse_notify({"daily": "21h", "close": "off", "new": "no"})["daily"], (21, 0))
+        for bad in ("notify daily=25:00", "notify close=abc", "notify top=maybe", "notify loud=on",
+                    "unit yen", "period year", "notify sometimes"):
+            with self.assertRaises(hs.HiveSwitchError, msg=bad):
+                hs.parse_simple_config(bad)
+
+    def test_close(self):
+        d = self.d
+        d.notify = dict(hs.NOTIFY_DEFAULTS, close=5.0)
+        d.announce_close(0, {"PRL": 1.0, "QUANTUS": 0.90}, 10.0, "PRL")
+        self.assertEqual(self.msgs, [])  # 10 % behind
+        d.announce_close(0, {"PRL": 1.0, "QUANTUS": 0.96}, 10.0, "PRL")
+        self.assertEqual(self.msgs, ["hiveswitch: QUANTUS is 4.0 % behind PRL (9.60$/day vs 10.00$/day)"])
+        d.announce_close(0, {"PRL": 1.0, "QUANTUS": 0.97}, 10.0, "PRL")
+        d.announce_close(0, {"QUANTUS": 1.0, "PRL": 0.98}, 10.0, "PRL")  # swapped: same pair, no repeat
+        d.announce_close(0, {"PRL": 1.0, "QUANTUS": 0.93}, 10.0, "PRL")  # 7 %: not far enough to re-arm
+        d.announce_close(0, {"PRL": 1.0, "QUANTUS": 0.97}, 10.0, "PRL")
+        self.assertEqual(len(self.msgs), 1)
+        d.announce_close(0, {"PRL": 1.0, "QUANTUS": 0.85}, 10.0, "PRL")  # 15 % > 2 x 5 %: re-armed
+        d.announce_close(0, {"PRL": 1.0, "QUANTUS": 0.97}, 10.0, "PRL")
+        self.assertEqual(len(self.msgs), 2)
+        d.state.pop("close_announced")
+        d.announce_close(0, {"QUANTUS": 0.97}, 10.0, "PRL")  # PRL being measured again: no message
+        d.announce_close(0, {"PRL": 1.0, "QUANTUS": 0.97}, 10.0, "PRL")
+        self.assertEqual(len(self.msgs), 3)
+        d.notify = dict(hs.NOTIFY_DEFAULTS)  # off by default
+        d.state.pop("close_announced")
+        d.announce_close(0, {"PRL": 1.0, "QUANTUS": 0.99}, 10.0, "PRL")
+        self.assertEqual(len(self.msgs), 3)
+
+    def test_daily(self):
+        d = self.d
+        d.notify = dict(hs.NOTIFY_DEFAULTS, daily=(8, 0))
+        revs = {"PRL": 0.00012359, "QUANTUS": 0.000115, "RVN": 0.00001}
+        day = time.mktime((2026, 12, 3, 0, 0, 0, 0, 0, -1))
+        d.state["current"] = "PRL"
+        d.state["profit_hist"] = [{"t": day + 8 * 3600 - h * 3600, "btc": {"PRL": 0.00012, "QUANTUS": 0.0001},
+                                   "usd": 50000, "mining": "PRL"} for h in range(1, 25)]
+        d.announce_daily(day + 7 * 3600 + 59 * 60, revs, 56910.0, "PRL")
+        self.assertEqual(self.msgs, [])  # before 08:00
+        d.announce_daily(day + 8 * 3600 + 120, revs, 56910.0, "PRL")
+        self.assertEqual(self.msgs, ["hiveswitch daily: mining PRL 7.03$/day (last 24 h: 6.00$/day) | "
+                                     "#1 PRL 7.03$/day, #2 QUANTUS 6.54$/day (-7%), #3 RVN 0.569$/day (-92%)"])
+        d.announce_daily(day + 9 * 3600, revs, 56910.0, "PRL")
+        self.assertEqual(len(self.msgs), 1)  # once a day
+        d.announce_daily(day + 86400 + 12 * 3600, revs, 56910.0, "PRL")
+        self.assertEqual(len(self.msgs), 1)  # started at 12:00, more than 3 h late: skipped that day
+        d.announce_daily(day + 2 * 86400 + 8 * 3600 + 300, revs, None, None)
+        self.assertEqual(self.msgs[-1], "hiveswitch daily: mining PRL 0.00012359 BTC/day | #1 PRL 0.00012359 "
+                                        "BTC/day, #2 QUANTUS 0.00011500 BTC/day (-7%), #3 RVN 0.00001000 BTC/day (-92%)")
 
 
 class KryptexWorker(unittest.TestCase):

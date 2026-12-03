@@ -6,7 +6,7 @@ of your coins, and shows the usual stats in HiveOS.
 
 - **No HiveOS API token** — works on free farms (HiveOS blocks API keys on them).
 - One Python file + the 4 HiveOS hook scripts, standard library only (stock HiveOS Python 3.10).
-- Profit = your hashrate × WhatToMine network data − pool fee − rejected shares − electricity (optional), compared in BTC and shown in $/day.
+- Profit = your hashrate × WhatToMine network data − pool fee − rejected shares − electricity (optional), compared in BTC and shown in $/day (or €, £, BTC, sat; per hour, day, week or month).
 - Anti-flapping: switch only if the best coin leads by `threshold_pct` for `confirm_minutes`, never before `min_hold_minutes`.
 - **Benchmarks**: measure your rig's hashrate on a coin from the shell (`--bench COIN`), or automatically (`autobench`, `new` by default), so a coin is ready the day it becomes profitable.
 - Learns your real hashrate per coin while mining; restarts crashed miners, and the miner
@@ -79,8 +79,13 @@ oc firopow core=100 mem=2000 pl=280
 # switch only for a 5 % lead held 30 min, stay at least 1 h on a coin
 switch threshold=5 confirm=30 hold=60
 
-# electricity price in $/kWh, deducted from each coin's profit
-power_cost=0.15
+# profits in euros per month; electricity price in €/kWh, deducted from each coin's profit
+unit eur
+period month
+power_cost=0.20
+
+# HiveOS messages: the ranking every day at 8:00, and when the second coin comes within 5 %
+notify daily=08:00 close=5
 ```
 
 Here RVN mines KawPow with the `oc kawpow` OC and FIRO uses the `oc firopow` line. PRL, the
@@ -116,8 +121,13 @@ name if the ticker is ambiguous), `miner=srbminer`, `args="--extra miner args"`,
 - `switch threshold=5 confirm=30 hold=60` — switch only if the best coin leads by
   `threshold` % for `confirm` minutes, and never before `hold` minutes on a coin.
   Also `force=RVN` (always mine this coin, to test it).
-- `power_cost=0.15` — electricity price in $/kWh: the GPUs' draw on each coin is deducted from
-  its profit (see [Profit ranking](#profit-ranking)). Not set: electricity is not deducted.
+- `power_cost=0.15` — electricity price per kWh, in $ (or in the currency of `unit`): the
+  GPUs' draw on each coin is deducted from its profit (see [Profit ranking](#profit-ranking)).
+  Not set: electricity is not deducted.
+- `unit usd|eur|gbp|chf|cad|aud|btc|sat` — currency of the profits shown (HiveOS line,
+  messages, `/profit`); `usd` by default. With a currency, the BTC price is taken in it.
+- `period h|d|w|m` — profits per hour, day (default), week or month (30 days).
+- `notify ...` — which HiveOS messages to send, see [HiveOS messages](#hiveos-messages).
 - `autobench off|new|on|full` — automatic benchmarks, from none to the most precise
   (`new` by default, see [Benchmarks](#benchmarks)).
 - `zpool/RVN:YOUR_RVN_ADDRESS [region=eu|na|sea|jp] [algos=kawpow,firopow]` — add every algo of
@@ -138,6 +148,8 @@ If *Extra config* starts with `{`, it is read as JSON:
                     "user": "YOUR_EPIC_WALLET.%WORKER_NAME%", "backup_urls": [], "extra_args": []}},
  "oc": {"kawpow": {"core_offset": 100, "mem_offset": 2000, "pl": 300}},
  "switch": {"threshold_pct": 5, "confirm_minutes": 30, "min_hold_minutes": 60},
+ "display": {"unit": "eur", "period": "d"},
+ "notify": {"top": true, "switch": true, "new_coin": true, "bench": true, "close": 5, "daily": "08:00"},
  "auto_update": true}
 ```
 </details>
@@ -278,11 +290,13 @@ its measured hashrate, when it was measured and when (and why) it will be benchm
 
 Every 5 minutes hiveswitch computes each coin's profit per day: your measured
 hashrate × WhatToMine (or zpool) data, minus the pool fee, in BTC and in $ (BTC price
-from Coinbase, CoinGecko as backup; the developer fee is not deducted). Then:
+from Coinbase, CoinGecko as backup; the developer fee is not deducted). `unit eur` (or `gbp`,
+`chf`, `cad`, `aud`) shows it in that currency instead, `unit btc` or `unit sat` in bitcoin;
+`period h|w|m` per hour, week or month (30 days) instead of per day. Then:
 
 - **Rejected shares**: hiveswitch counts the accepted and rejected shares of each coin while
   mining it (the last ~1000 shares, from 30 shares on) and deducts the rejected part.
-- **Electricity**, with `power_cost=0.15` ($/kWh): the GPUs' draw on each coin, read with
+- **Electricity**, with `power_cost=0.15` ($/kWh, or in the currency of `unit`): the GPUs' draw on each coin, read with
   nvidia-smi while mining it and during its benchmark, × 24 h × the price, is deducted.
   A coin not measured yet counts with the average draw of the others (shown `~`). Only the
   GPUs count: the rest of the rig draws the same whatever the coin. A coin can end up
@@ -292,14 +306,8 @@ from Coinbase, CoinGecko as backup; the developer fee is not deducted). Then:
   mined and its profit, `1.0.0 PRL 8.01$/d`, or the most profitable coin when it is another
   one, `1.0.0 XEL bench (top PRL 8.01$/d)`, or `1.0.0 PRL measuring` while the coin mined is
   measured again after an OC change. The miner used is in the log.
-- A HiveOS message tells when another coin becomes the most profitable
-  (`hiveswitch: top coin RVN 9.20$/day (was PRL 7.90$/day)`), once, and only when it leads by
-  the switch `threshold` (no message for coins swapping places by a hair).
-- A HiveOS message also tells when a coin that hiveswitch can mine is in WhatToMine's top 10
-  but not in your config (`hiveswitch: in WhatToMine's top 10, not in your config: #2 QUANTUS
-  (quantus with srbminer), ...`), once per coin, again after 30 days if it is still there. The
-  rank is WhatToMine's, for its reference rig: add the coin with a pool and wallet, then
-  `--bench` it to see what it earns on your rig. `/profit` lists them too.
+- HiveOS messages tell when the top coin changes, when a coin enters WhatToMine's top 10, and
+  more: see [HiveOS messages](#hiveos-messages).
 - The full ranking, from Hive Shell:
 
 ```
@@ -326,6 +334,23 @@ PRL profitability, day averages (BTC/day at your hashrate; $ at each hour's BTC 
   2026-12-02  7.99$/day  0.00013400 BTC/day  (24 h)
   2026-12-03  7.81$/day  0.00013150 BTC/day  (24 h)  -1.9 % vs day before
 ```
+
+### HiveOS messages
+
+hiveswitch sends these messages to the HiveOS dashboard. Choose them with a `notify` line in
+*Extra config*, e.g. `notify daily=08:00 close=5`, or `notify off daily=08:00` (only the daily
+ranking). GPU errors and pool failures are always reported.
+
+| Option | Default | Message |
+|---|---|---|
+| `top=on` | on | another coin becomes the most profitable: `hiveswitch: top coin RVN 9.20$/day (was PRL 7.90$/day)`. Once, and only when it leads by the switch `threshold` (no message for coins swapping places by a hair). |
+| `switch=on` | on | hiveswitch switches coin: `hiveswitch: PRL -> RVN (...)`. |
+| `new=on` | on | a coin that hiveswitch can mine is in WhatToMine's top 10 but not in your config: `hiveswitch: in WhatToMine's top 10, not in your config: #2 QUANTUS (quantus with srbminer), ...`. Once per coin, again after 30 days if it is still there. The rank is WhatToMine's, for its reference rig: add the coin with a pool and wallet, then `--bench` it to see what it earns on your rig. `/profit` lists them too. |
+| `bench=on` | on | a benchmark ended, with its result (see [Benchmarks](#benchmarks)). |
+| `close=5` | off | the second coin comes within 5 % of the top coin: `hiveswitch: QUANTUS is 4.0 % behind PRL (6.75$/day vs 7.03$/day)`. Once per pair of coins, again after the gap went back over twice that. |
+| `daily=08:00` | off | the ranking once a day at that time (the rig's clock; not sent if hiveswitch starts more than 3 h later): `hiveswitch daily: mining PRL 7.03$/day (last 24 h: 7.10$/day) \| #1 PRL 7.03$/day, #2 QUANTUS 6.54$/day (-7%), ...`. *last 24 h* is what the coins mined earned, hour by hour. |
+
+The amounts follow `unit` and `period`.
 
 ## Pool failover
 
@@ -369,7 +394,7 @@ All from the rig's shell (Hive Shell or SSH), while hiveswitch runs. `hs` below 
 | Command | Shows |
 |---|---|
 | `tail -f /var/log/miner/custom/hiveswitch.log` | the log, live: switches, benchmarks, failovers, errors |
-| `curl -s 127.0.0.1:40210/profit` | the profit ranking of your coins in $/day, and the day averages of the coin mined |
+| `curl -s 127.0.0.1:40210/profit` | the profit ranking of your coins in $/day (or `unit`/`period`), and the day averages of the coin mined |
 | `hs --history [COIN]` | profitability history of a coin (default: the coin mined): day averages over 7 days, every hour of the last 48 h. Also `curl -s "127.0.0.1:40210/history?coin=PRL"` |
 | `curl -s 127.0.0.1:40210/status` | full state (JSON): coin mined, measured hashrates, switch history, pools in use, fee |
 | `curl -s 127.0.0.1:40210/hiveos` | the stats sent to HiveOS (JSON) |
