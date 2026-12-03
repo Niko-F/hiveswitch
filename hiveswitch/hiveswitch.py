@@ -123,6 +123,43 @@ MINERS = {
     },
 }
 
+# Developer fee (%) per miner and algo, from the official READMEs (read 2026-12-03). Deducted
+# from the profit of a coin, like the pool fee; an algo missing here counts 0 (fee not published
+# for that name). KRig: see miner_fee_pct.
+MINER_FEES = {
+    # SRBMiner-MULTI README, ALGORITHMS table ("[0.85%]")
+    "srbminer": {"kawpow": 0.85, "xelishashv3": 1.5, "progpow_epic": 0.85, "progpow_zano": 0.85,
+                 "evrprogpow": 0.85, "firopow": 0.85, "meowpow": 0.85, "autolykos2": 1.0, "etchash": 0.65,
+                 "ethash": 0.65, "fishhash": 0.0, "qhash": 1.5, "heavyhash": 0.85, "blake3_decred": 1.0,
+                 "phihash": 0.85, "oggpow": 0.85, "verthash": 1.0, "xhash": 3.0, "sha256d_csd": 1.0,
+                 "cryptonight_gpu": 0.85, "quantus": 2.0, "noid": 2.0, "pearlhash": 2.0},
+    # Rigel README, "Supported algorithms" table, "Fee" column
+    "rigel": {"abelian": 1.0, "alephium": 0.7, "autolykos2": 1.0, "etchash": 0.7, "ethash": 0.7, "fishhash": 1.0,
+              "karlsenhashv2": 1.0, "kawpow": 1.0, "nexapow": 2.0, "octopus": 2.0, "progpowz": 1.0,
+              "sha256ton": 1.0, "sha3x": 1.0, "sha512256d": 1.0, "xelishashv3": 2.0},
+    # lolMiner README "Fee %" table (rows Alephium, Autolykos V2, Etchash, Ethash (ETHW), Ironfish,
+    # KarlsenV2, Nexa, Octopus, PyrinV2, Radiant, Sha3X, Rethereum); zelhash "1.0 / 1.5" unexplained
+    # there: the higher one; ubqhash not listed
+    "lolminer": {"alephium": 0.75, "autolykos2": 1.5, "etchash": 0.7, "ethash": 0.7, "fishhash": 1.0,
+                 "zelhash": 1.5, "karlsenhashv2": 1.0, "nexapow": 2.0, "octopus": 2.0, "pyrinhashv2": 1.0,
+                 "sha512256d": 0.75, "sha3x": 1.0, "ethashb3": 1.0},
+}
+KRIG_FEE_ELSEWHERE = 3.0  # krig-miner --help 1.8.2: "Devfee: 0% on Kryptex pools; 3% minimum on other pools."
+
+
+def miner_fee_pct(miner, algo, url):
+    """Developer fee (%) a miner takes on an algo and pool."""
+    if miner == "krig":
+        return 0.0 if is_kryptex(url or "") else KRIG_FEE_ELSEWHERE
+    return MINER_FEES.get(miner, {}).get((algo or "").lower(), 0.0)
+
+
+def coin_miner_fee(c):
+    """A coin's miner fee (%): miner_fee= from Extra config, else the miner's published fee."""
+    if c.get("miner_fee_pct") is not None:
+        return float(c["miner_fee_pct"])
+    return miner_fee_pct(c.get("miner"), c.get("algo"), c.get("url"))
+
 # coins Rigel wants named with --coin (README: "Supported coins")
 RIGEL_COINS = {"kawpow": ("RVN", "QUAI", "XNA"), "ethash": ("ETHW", "OCTA", "XPB"), "autolykos2": ("ERG",)}
 LOLMINER_ALGOS = {"alephium": "ALEPH", "autolykos2": "AUTOLYKOS2", "etchash": "ETCHASH", "ethash": "ETHASH",
@@ -383,6 +420,8 @@ def ranking_lines(ranking, current=None, units=DEFAULT_UNITS):
         line = "#%d %-*s %s%s(%s) Hash: %s" % (i, width, key, money, delta, units.crypto(btc),
                                                fmt_hashrate(hs) if hs else "?")
         det = (ranking.get("detail") or {}).get(key) or {}
+        if det.get("mfee"):
+            line += ", miner fee %g %%" % det["mfee"]
         if det.get("rej"):
             line += ", rejected %.1f %%" % (det["rej"] * 100)
         if det.get("w"):
@@ -631,6 +670,7 @@ POOL_NAMES = ("kryptex", "zpool")
 
 COIN_KEYS = {"algo": "algo", "url": "url", "user": "user", "wallet": "user", "pass": "pass", "password": "pass",
              "fee": "pool_fee_pct", "pool_fee": "pool_fee_pct", "pool_fee_pct": "pool_fee_pct",
+             "miner_fee": "miner_fee_pct", "minerfee": "miner_fee_pct", "miner_fee_pct": "miner_fee_pct",
              "hashrate": "hashrate", "miner": "miner", "wtm": "wtm_name", "wtm_name": "wtm_name",
              "backup": "backup_urls", "backups": "backup_urls", "backup_urls": "backup_urls",
              "args": "extra_args", "extra_args": "extra_args"}
@@ -1022,6 +1062,8 @@ def build_coins(cfg, worker):
         c["urls"] = [c["url"]] + [substitute(u, worker) for u in backups if u and u != c["url"]]
         c["hashrate_hs"] = parse_hashrate(c["hashrate"]) if c.get("hashrate") else None
         c["pool_fee_pct"] = float(c.get("pool_fee_pct", 0))
+        if c.get("miner_fee_pct") is not None:
+            c["miner_fee_pct"] = float(c["miner_fee_pct"])
         c["key"] = key
     return coins
 
@@ -2014,7 +2056,7 @@ class Daemon(object):
         return None
 
     def net_revenues(self, gross):
-        """Deduct rejected shares and, with power_cost, the electricity of the GPUs. A coin without
+        """Deduct rejected shares, the miner's developer fee and, with power_cost, the electricity of the GPUs. A coin without
         a power measurement is counted with the average draw of the measured ones (shown with ~)."""
         self.rev_detail = {}
         price = self.btc_price() if self.power_cost and gross else None
@@ -2024,10 +2066,14 @@ class Daemon(object):
         ws = [w for w in known.values() if w]
         avg = sum(ws) / len(ws) if ws else None
         out = {}
+        coins = getattr(self, "coins", {})
         for key, g in gross.items():
             rej = reject_ratio(self.state["measured"].get(key))
             d = {"gross": g, "rej": round(rej, 4)}
-            net = g * (1.0 - rej)
+            mfee = coin_miner_fee(coins[key]) if key in coins else 0.0
+            if mfee:
+                d["mfee"] = mfee
+            net = g * (1.0 - rej) * (1.0 - mfee / 100.0)
             w = known[key] or avg
             if w:
                 d["w"] = round(w)
@@ -2377,7 +2423,8 @@ class Daemon(object):
                 continue
             hs = self.hashrate(key)
             if hs and (walgo not in out or hs > out[walgo]["hs"]):
-                out[walgo] = {"hs": hs, "key": key, "algo": c["algo"].lower(), "w": self.watts(key)}
+                out[walgo] = {"hs": hs, "key": key, "algo": c["algo"].lower(), "w": self.watts(key),
+                              "mfee": coin_miner_fee(c)}
         return out
 
     def new_coins(self):
@@ -2404,6 +2451,8 @@ class Daemon(object):
             if name in known or not rate or e.get("lagging") or not wtm_is_coin(name, e):
                 continue
             res = daily_revenue(e, rate["hs"], self.NEW_COIN_FEE_PCT)
+            if res:
+                res = (res[0], res[1] * (1.0 - rate.get("mfee", 0.0) / 100.0))
             if not res or res[1] <= 0:
                 continue
             btc = res[1]

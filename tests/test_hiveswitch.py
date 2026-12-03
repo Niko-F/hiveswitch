@@ -201,6 +201,26 @@ class SrbMiner(unittest.TestCase):
         d.state["measured"]["QUANTUS"]["miner"] = "krig"
         self.assertEqual(d.hashrate("QUANTUS"), 1.9e9)
 
+    def test_miner_fee(self):
+        kx, hero = "stratum+ssl://qtc-eu.kryptex.network:8049", "stratum+ssl://fr.quantus.herominers.com:1155"
+        self.assertEqual(hs.miner_fee_pct("krig", "quantus", kx), 0.0)
+        self.assertEqual(hs.miner_fee_pct("krig", "pearlhash", hero), 3.0)
+        self.assertEqual(hs.miner_fee_pct("srbminer", "quantus", hero), 2.0)
+        self.assertEqual(hs.miner_fee_pct("lolminer", "ubqhash", hero), 0.0)  # not published
+        self.assertEqual(hs.coin_miner_fee({"miner": "srbminer", "algo": "quantus", "miner_fee_pct": 1.5}), 1.5)
+        coins = hs.build_coins({"flight_sheet": {}, "meta_coin": None, "extra": hs.parse_simple_config(
+            "QUANTUS algo=quantus url=%s wallet=w fee=1 miner_fee=2.5" % hero)}, "w")
+        self.assertEqual(coins["QUANTUS"]["miner_fee_pct"], 2.5)
+        d = hs.Daemon.__new__(hs.Daemon)
+        d.coins = {"Q": {"miner": "srbminer", "algo": "quantus", "url": hero}, "P": {"miner": "krig", "url": kx}}
+        d.power_cost, d.state = 0, {"measured": {}}
+        d.watts = lambda k: None
+        out = d.net_revenues({"Q": 1.0, "P": 1.0})
+        self.assertAlmostEqual(out["Q"], 0.98)
+        self.assertEqual(out["P"], 1.0)
+        line = hs.ranking_lines({"revs": out, "detail": d.rev_detail})[1]
+        self.assertIn("miner fee 2 %", line)
+
     def test_legacy_measure_miner(self):
         auto = {"miner_auto": True}
         self.assertEqual(hs.legacy_miner(dict(auto, algo="quantus", miner="krig")), "srbminer")
@@ -1118,7 +1138,7 @@ class DaemonZpool(unittest.TestCase):
         d.state["measured"]["ZP-KAWPOW"] = {"hs": 181e6, "n": d.MIN_SAMPLES, "t": 1e12, "oc": "stock"}
         d.state["measured"]["PRL"] = {"hs": 505e12, "n": d.MIN_SAMPLES, "t": 1e12, "oc": "hive"}
         revs = d.revenues()
-        self.assertAlmostEqual(revs["ZP-KAWPOW"], hs.zpool_revenue(Zpool.STATUS["kawpow"], 181e6))
+        self.assertAlmostEqual(revs["ZP-KAWPOW"], hs.zpool_revenue(Zpool.STATUS["kawpow"], 181e6) * (1 - 0.85 / 100))  # SRBMiner fee
         self.assertIn("PRL", revs)
 
     def test_unmeasured_coin_messages(self):

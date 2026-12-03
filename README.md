@@ -6,7 +6,7 @@ of your coins, and shows the usual stats in HiveOS.
 
 - **No HiveOS API token** — works on free farms (HiveOS blocks API keys on them).
 - One Python file + the 4 HiveOS hook scripts, standard library only (stock HiveOS Python 3.10).
-- Profit = your hashrate × WhatToMine network data − pool fee − rejected shares − electricity (optional), compared in BTC and shown in $/day (or €, £, BTC, sat; per hour, day, week or month).
+- Profit = your hashrate × WhatToMine network data − pool fee − miner fee − rejected shares − electricity (optional), compared in BTC and shown in $/day (or €, £, BTC, sat; per hour, day, week or month).
 - Anti-flapping: switch only if the best coin leads by `threshold_pct` for `confirm_minutes`, never before `min_hold_minutes`.
 - **Benchmarks**: measure your rig's hashrate on a coin from the shell (`--bench COIN`), or automatically (`autobench`, `new` by default), so a coin is ready the day it becomes profitable.
 - Learns your real hashrate per coin while mining; restarts crashed miners, and the miner
@@ -31,9 +31,13 @@ of your coins, and shows the usual stats in HiveOS.
 
 When several miners support an algo, the first one in this table is used (Rigel is
 skipped on rigs without NVIDIA GPUs, KRig on pools other than Kryptex, where its fee is
-3% or more: SRBMiner mines Pearl there for 3% and Quantus for 2%); add `miner=lolminer` (or `rigel`, `srbminer`) to a
+3% or more: SRBMiner mines Pearl and Quantus there for 2%); add `miner=lolminer` (or `rigel`, `srbminer`) to a
 coin line to choose. Miners are downloaded from their official GitHub releases on first use
 (archive hash checked when pinned) into `/hive/miners/custom/hiveswitch-data/miners/`.
+
+Each miner's developer fee for the algo (from its README; KRig 0% on Kryptex, 3% elsewhere)
+is deducted from the coin's profit, so that a coin is compared at what you actually get; `/profit`
+shows it as "miner fee 2 %". `miner_fee=1.5` on a coin line overrides it.
 
 ## Flight sheet
 
@@ -119,7 +123,7 @@ columns are free.
   only to set options, e.g. `PRL fee=1`.
 
 Coin options: OC `core=` (offset), `core_lock=`, `mem=` (offset), `mem_lock=`, `pl=`
-(see [Overclocking](#overclocking-per-algorithm-nvidia)), `fee=1` (pool fee %, used to compare coins), `hashrate=120MH` (start value,
+(see [Overclocking](#overclocking-per-algorithm-nvidia)), `fee=1` (pool fee %, used to compare coins), `miner_fee=1.5` (miner developer fee %, by default the miner's published fee), `hashrate=120MH` (start value,
 the benchmark measures it), `backup=URL1,URL2` (backup pools), `wtm=Name` (WhatToMine coin
 name if the ticker is ambiguous), `miner=srbminer`, `args="--extra miner args"`, `pass=x`.
 
@@ -297,7 +301,7 @@ its measured hashrate, when it was measured and when (and why) it will be benchm
 ## Profit ranking
 
 Every 5 minutes hiveswitch computes each coin's profit per day: your measured
-hashrate × WhatToMine (or zpool) data, minus the pool fee, in BTC and in $ (BTC price
+hashrate × WhatToMine (or zpool) data, minus the pool fee and the miner's developer fee, in BTC and in $ (BTC price
 from Coinbase, CoinGecko as backup; the developer fee is not deducted). `unit eur` (or `gbp`,
 `chf`, `cad`, `aud`) shows it in that currency instead, `unit btc` or `unit sat` in bitcoin;
 `period h|w|m` per hour, week or month (30 days) instead of per day. Then:
