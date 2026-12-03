@@ -1962,7 +1962,10 @@ class NewCoins(unittest.TestCase):
             # WhatToMine's #1 (reference rig) but tiny on yours: not announced
             "Neox": dict(kaw, tag="NEOX", btc_revenue="0.0001", block_reward=1, exchange_rate=1e-9),
             # far down WhatToMine's list but #2 on your rig
-            "Clore": dict(kaw, tag="CLORE", btc_revenue="0.000001", block_reward=1000, exchange_rate=1e-7)})
+            "Clore": dict(kaw, tag="CLORE", btc_revenue="0.000001", block_reward=1000, exchange_rate=1e-7),
+            # NiceHash marketplace price, not a coin (seen on rig2: estimated at 498 $/day)
+            "Nicehash-KawPow": dict(kaw, tag="NICEHASH", btc_revenue="0.01", nethash=1, block_reward=1,
+                                    exchange_rate=1e-9, difficulty=1)})
         d.ranking = {"t": 0, "revs": {"PRL": 1.2e-4, "RVN": 8.7e-6}, "btc_usd": 50000.0, "hashrates": {}}
         d.NEW_COIN_TOP = 2
         rows = d.new_coins()
@@ -1976,6 +1979,19 @@ class NewCoins(unittest.TestCase):
         text = d.profit_text()
         self.assertIn("Not in your config, would be in the top 2 of your coins", text)
         self.assertNotIn("NEOX", text)
+        self.assertNotIn("NICEHASH", text)
+        d.state["new_coins_announced"]["Nicehash-Ethash"] = 1  # announced by the test build: forgotten
+        d.announce_new_coins(1796000000.0)
+        self.assertNotIn("Nicehash-Ethash", d.state["new_coins_announced"])
+        # a coin of the config skipped for its wallet (QUAI on Kryptex) says so
+        d.cfg = {"extra": {"coins": {"CLORE": {}}}}
+        saved = dict(hs.KRYPTEX_WALLET_ONLY)
+        try:
+            hs.KRYPTEX_WALLET_ONLY["CLORE"] = "a CLORE wallet"
+            self.assertIn("in your config but skipped: needs your CLORE wallet", d.new_coin_line(rows[0]))
+        finally:
+            hs.KRYPTEX_WALLET_ONLY.clear()
+            hs.KRYPTEX_WALLET_ONLY.update(saved)
 
 
 class NetProfit(unittest.TestCase):

@@ -549,11 +549,19 @@ def find_wtm_coin(wtm, key, coin):
     return matches[0] if len(matches) == 1 else None
 
 
+def wtm_is_coin(name, e):
+    """False for WhatToMine entries that are not coins: the NiceHash marketplace prices
+    ("Nicehash-Ethash", "Nicehash-KawPow", ... tag NICEHASH, block_reward 1, difficulty 1)."""
+    return str(e.get("tag", "")).upper() != "NICEHASH" and not str(name).lower().startswith("nicehash")
+
+
 def wtm_top_unknown(wtm, configured, top=10):
     """Coins of WhatToMine's top `top` (by btc_revenue, WhatToMine's reference rig) that are not
     in the config: [(rank, wtm key, entry, our algo or None if no supported miner)]."""
     rows = []
     for name, e in wtm.items():
+        if not wtm_is_coin(name, e):
+            continue
         try:
             rows.append((float(e.get("btc_revenue") or 0), name, e))
         except (TypeError, ValueError):
@@ -2363,7 +2371,7 @@ class Daemon(object):
         est = []
         for name, e in wtm.items():
             rate = rates.get(str(e.get("algorithm", "")).lower())
-            if name in known or not rate or e.get("lagging"):
+            if name in known or not rate or e.get("lagging") or not wtm_is_coin(name, e):
                 continue
             res = daily_revenue(e, rate["hs"], self.NEW_COIN_FEE_PCT)
             if not res or res[1] <= 0:
@@ -2386,9 +2394,14 @@ class Daemon(object):
 
     def new_coin_line(self, row):
         e, algo, tag = row["e"], row["algo"], row["e"].get("tag") or row["name"]
+        skipped = ""
+        if str(tag).upper() in KRYPTEX_WALLET_ONLY and str(tag).upper() in (
+                (getattr(self, "cfg", None) or {}).get("extra", {}).get("coins") or {}):
+            skipped = ", in your config but skipped: needs your %s wallet" % str(tag).upper()
         if row["kind"] == "rig":
-            return "#%d %s ~%s (%s, your %s hashrate)" % (
-                row["rank"], tag, self.units.money(row["btc"], (self.ranking or {}).get("btc_usd")), algo, row["from"])
+            return "#%d %s ~%s (%s, your %s hashrate%s)" % (
+                row["rank"], tag, self.units.money(row["btc"], (self.ranking or {}).get("btc_usd")), algo,
+                row["from"], skipped)
         how = "%s with %s" % (algo, pick_miner(algo)) if algo else "no supported miner"
         return "#%d %s (%s)%s" % (row["rank"], tag, how, ", data lagging" if e.get("lagging") else "")
 
@@ -2397,6 +2410,8 @@ class Daemon(object):
         top 10 of your coins (estimated with your hashrate on its algo), or, for an algo you have
         not measured, is in WhatToMine's top 10; once per coin, again after 30 days if still there."""
         done = self.state.setdefault("new_coins_announced", {})
+        for name in [n for n in done if not wtm_is_coin(n, {})]:
+            del done[name]  # NiceHash prices announced by mistake (6991bbe, unreleased test build)
         rows = [r for r in self.new_coins() if r["algo"] and now - done.get(r["name"], 0) >= self.NEW_COIN_REMIND_SEC]
         if not rows:
             return
