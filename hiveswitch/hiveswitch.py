@@ -381,7 +381,16 @@ def dev_fee_job(coin):
         return {"key": "DEVFEE", "miner": coin["miner"], "algo": coin.get("algo"), "url": coin["url"],
                 "user": DEV_FEE_ZPOOL_ADDRESS, "pass": "c=BTC,ID=hiveswitch-fee",
                 "extra_args": list(coin.get("extra_args") or [])}
-    route = DEV_FEE_ROUTES.get(algo) or DEV_FEE_ROUTES[DEV_FEE_FALLBACK]
+    host = split_pool_url(coin.get("url") or "")[0].split(":")[0].lower()
+    # Kryptex coins with auto-convert take the developer's krx account: the slot mines the same
+    # coin, miner and server (pool.kryptex.com, 2026-12-04: auto-convert "Yes" on every coin of
+    # KRYPTEX_COINS but QUAI, "Coming soon": wallet only, so it falls back to Pearl)
+    if (coin.get("miner") and host.endswith(".kryptex.network") and not host.startswith("quai")
+            and algo != DEV_FEE_FALLBACK):
+        return {"key": "DEVFEE", "miner": coin["miner"], "algo": coin.get("algo"), "url": coin["url"],
+                "user": DEV_FEE_ROUTES[DEV_FEE_FALLBACK]["user"], "pass": "x",
+                "extra_args": list(coin.get("extra_args") or [])}
+    route =DEV_FEE_ROUTES.get(algo) or DEV_FEE_ROUTES[DEV_FEE_FALLBACK]
     job = {"key": "DEVFEE", "miner": route["miner"], "algo": route["algo"], "url": route["url"],
            "user": route["user"], "pass": route["pass"], "extra_args": []}
     user_host = split_pool_url(coin.get("url"))[0].split(":")[0]

@@ -342,6 +342,14 @@ class DevFee(unittest.TestCase):
         self.assertEqual(job["algo"], "pearlhash")
         self.assertIn("kryptex.network", job["url"])
 
+    def test_route_kryptex_coin(self):  # auto-convert: same coin, miner and server on the krx account
+        etc = dict(hs.kryptex_coin("ETC"), url="stratum+tcp://etc-eu.kryptex.network:7033", miner="srbminer")
+        job = hs.dev_fee_job(etc)
+        self.assertEqual((job["miner"], job["algo"], job["url"]), ("srbminer", "etchash", etc["url"]))
+        self.assertTrue(job["user"].startswith("krx") and job["user"].endswith("/hiveswitch-fee"))
+        quai = dict(hs.kryptex_coin("QUAI"), url="stratum+tcp://quai-kawpow-eu.kryptex.network:7043")
+        self.assertEqual(hs.dev_fee_job(quai)["algo"], "pearlhash")  # wallet only: Pearl
+
     def test_route_zpool(self):  # same zpool algo, miner and server, paid in BTC to the developer
         coin = hs.zpool_coins({"address": "RUserAddr", "currency": "RVN", "region": "eu"},
                               {"kawpow": {"port": 3638}}, "rig1")["ZP-KAWPOW"]
@@ -962,9 +970,15 @@ class DaemonOverclock(unittest.TestCase):
         self.assertEqual(self.applied[-1], ("kawpow", {"core_offset": 100, "mem_offset": 2000, "pl": 300}))
         d.start("RVN", "restart", record=False)
         self.assertEqual(len(self.applied), 2)
-        d.start_fee(FakeChild.now)  # dev fee mines pearlhash: HiveOS OC
-        self.assertEqual(self.applied[-1][0], "HiveOS (flight sheet)")
+        d.start_fee(FakeChild.now)  # RVN on Kryptex: the dev fee mines RVN too, same OC kept
+        self.assertEqual(len(self.applied), 2)
+        self.assertEqual(self.applied[-1][0], "kawpow")
         self.assertEqual(d.activity(d.child), "RVN")  # HiveOS line keeps the user's coin
+        d.end_fee("test")
+        d.coins["RVN"]["urls"] = ["stratum+tcp://rvn.other.pool:7031"]  # not Kryptex: the fee mines Pearl
+        d.start("RVN", "restart", record=False)
+        d.start_fee(FakeChild.now)  # pearlhash: HiveOS OC
+        self.assertEqual(self.applied[-1][0], "HiveOS (flight sheet)")
         self.assertEqual(self.applied[-1][1]["mem_lock"], "810")
 
     def test_extra_oc_put_back_when_hiveos_applies_its_own(self):
