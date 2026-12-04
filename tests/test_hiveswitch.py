@@ -1509,7 +1509,7 @@ class OcTune(unittest.TestCase):
             d.request_tune("XYZ", "280")
         self.assertIn("pl 280 W", d.request_tune("prl", "280"))
         self.assertEqual(d.tune_request, {"key": "PRL", "pl": 280, "what": "core", "step": None, "minutes": 3,
-                                          "validate": 30, "keep": [], "goal": "perf"})
+                                          "validate": 30, "keep": [], "goal": "perf", "start": "oc"})
         with self.assertRaises(hs.HiveSwitchError):
             d.request_tune("PRL", "280")  # already queued
 
@@ -2427,6 +2427,20 @@ class TuneDaemon(unittest.TestCase):
         self.assertIsNone(entry)  # the 4th error: tuned OC dropped
         self.assertEqual(len(d.starts), 4)
         self.assertTrue(any("tuned OC dropped" in m for m in self.msgs))
+
+    def test_tune_from_stock_clocks(self):
+        d = self.d
+        saved = hs.gpu_default_pl
+        hs.gpu_default_pl = lambda: [320, 320]
+        try:
+            self.assertIn("from stock clocks", d.request_tune("PRL", None, "auto", start="stock"))
+            d.begin_tune(self.clock[0])
+        finally:
+            hs.gpu_default_pl = saved
+        oc = hs.normalize_oc(self.applied)  # the pearlhash oc line is not the start
+        self.assertEqual((oc["core_lock"], oc["core_offset"], oc["mem_lock"], oc["pl"]), ("0", "0", "0", "320"))
+        with self.assertRaises(hs.HiveSwitchError):
+            d.request_tune("PRL", None, "auto", start="zero")
 
     def test_steady_hashrate(self):
         d = self.d

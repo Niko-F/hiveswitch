@@ -3878,7 +3878,8 @@ class Daemon(object):
         self.start(b["back"], "after benchmark", record=False)
 
     # -- OC tuning -------------------------------------------------------- #
-    def request_tune(self, key, pl, what="core", step=None, minutes=None, validate=None, keep=None, goal="auto"):
+    def request_tune(self, key, pl, what="core", step=None, minutes=None, validate=None, keep=None, goal="auto",
+                     start="oc"):
         """Queue an OC tuning of a coin's algo, from the local API. The power limit is required:
         tuning never goes above it. step: MHz per step (default 15 on the core); minutes: measure
         time per step (default 3, plus 1 min to settle); validate: minutes of the final run
@@ -3892,6 +3893,8 @@ class Daemon(object):
         if goal not in ("auto", "perf", "eco"):
             raise HiveSwitchError("tune: goal=%r, expected auto, perf or eco" % goal)
         goal = self.tune_goal(goal)
+        if start not in ("oc", "stock"):
+            raise HiveSwitchError("tune: start=%r, expected oc or stock" % start)
         if what == "auto" and pl in (None, ""):
             pl = None  # the OC's own power limit, else the GPUs' default one (begin_tune)
         else:
@@ -3926,9 +3929,10 @@ class Daemon(object):
         if self.tune or self.tune_request:
             raise HiveSwitchError("tune: already running (stop it with /tune?stop=1)")
         self.tune_request = {"key": key, "pl": pl, "what": what, "step": step, "minutes": minutes,
-                             "validate": validate, "keep": kept, "goal": goal}
-        return ("OC tuning of %s (%s, %s%s) queued: %s, %s%d min per step, %d min validation%s"
+                             "validate": validate, "keep": kept, "goal": goal, "start": start}
+        return ("OC tuning of %s (%s, %s%s%s) queued: %s, %s%d min per step, %d min validation%s"
                 % (key, self.coins[key]["algo"], what, " " + goal if what == "auto" else "",
+                   ", from stock clocks" if start == "stock" else "",
                    "pl %d W" % pl if pl else "pl of the OC, else the GPUs' default one",
                    "" if what == "auto" else "step %s MHz, " % (step or "default"), minutes, validate,
                    ", GPU %s kept" % ",".join(map(str, kept)) if kept else ""))
@@ -3973,6 +3977,8 @@ class Daemon(object):
         job = self.job(key)
         try:
             label, oc = self.oc_for(job)
+            if req.get("start") == "stock":  # as if never tuned: no offset, no lock
+                label, oc = "stock", {}
             if oc is None:
                 base = self.hive_oc()
                 if base is None:
@@ -4471,7 +4477,8 @@ class Daemon(object):
                         elif q.get("coin"):
                             body = {"note": daemon.request_tune(q["coin"], q.get("pl"), q.get("what") or "core",
                                                                 q.get("step"), q.get("minutes"), q.get("validate"),
-                                                                q.get("keep"), q.get("goal") or "auto"),
+                                                                q.get("keep"), q.get("goal") or "auto",
+                                                                q.get("start") or "oc"),
                                     "follow": "tail -f /var/log/miner/custom/hiveswitch.log | grep 'OC tune'"}
                         else:
                             body = daemon.tune_status()
@@ -4623,6 +4630,8 @@ def tune_cli(args):
             url += "&pl=%d" % args.pl
         if args.what == "auto":
             url += "&goal=%s" % args.goal
+        if args.start != "oc":
+            url += "&start=%s" % args.start
         for name in ("step", "minutes", "validate"):
             if getattr(args, name) is not None:
                 url += "&%s=%d" % (name, getattr(args, name))
@@ -4655,6 +4664,9 @@ def main(argv=None):
                    help="with --what auto: auto (default: profit after electricity when option power_cost "
                         "is set, else the most hashrate), perf (most hashrate) or eco (profit after "
                         "electricity, or hashrate per watt)")
+    p.add_argument("--from", dest="start", choices=("oc", "stock"), default="oc",
+                   help="--tune starts from the OC the coin uses now (oc, default) or from the stock clocks "
+                        "(stock: no offset, no lock; the power limit of --pl, else the GPUs' default one)")
     p.add_argument("--step", type=int, help="MHz per step for --tune (default 15 on the core, 25 on a "
                    "memory lock, 100 on a memory offset)")
     p.add_argument("--minutes", type=int, help="measure time per step for --tune (default 3, plus 1 to settle)")

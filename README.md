@@ -265,7 +265,8 @@ their algo), best first, on your pool. An algo with an OC of yours is never touc
   that is why only the coins close to the top are tuned.
 
 The same by hand, for one coin: `hs --tune PRL --what auto` (`--goal perf` or `--goal eco` to
-force the goal). `--pl` is optional there: the OC's own power limit, else the GPUs' default one.
+force the goal; `--from stock` to start from the stock clocks instead of the coin's OC, as if it
+had never been tuned). `--pl` is optional there: the OC's own power limit, else the GPUs' default one.
 It runs:
 
 1. a **probe** of 3 steps: the starting OC, the core 60 MHz higher, the memory faster
@@ -521,6 +522,7 @@ All from the rig's shell (Hive Shell or SSH), while hiveswitch runs. `hs` below 
 | Command | Does |
 |---|---|
 | `hs --tune PRL --what auto` | find what PRL's algo needs and tune it (power limit: the OC's, else the GPUs' default); the result is used at once if no `oc` line covers the algo |
+| `... --from stock` | start from the stock clocks (no offset, no lock) instead of the coin's OC |
 | `... --goal perf` / `--goal eco` | with `--what auto`: force the goal (default: profit after electricity when `power_cost` is set, else hashrate) |
 | `hs --tune PRL --pl 280` | tune the core clock of each GPU for PRL's algo, power limit 280 W (required) |
 | `... --what mem` | tune the memory clock instead of the core |
