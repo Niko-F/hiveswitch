@@ -1096,9 +1096,14 @@ def build_coins(cfg, worker):
     if extra.get("pools"):  # line syntax with kryptex/zpool/pool lines: the flight sheet's pool is not used
         cfg = dict(cfg, flight_sheet={}, meta_coin=None, extra_only=True)
     fs = cfg.get("flight_sheet") or {}
+    # several pools selected in the flight sheet: HiveOS puts one URL per line in CUSTOM_URL
+    # (seen on rig2, 2026-12-04); the first is the pool, the others its backups
+    fs_urls = [u for u in re.split(r"[\s,]+", fs.get("url") or "") if u]
+    fs = dict(fs, url=fs_urls[0] if fs_urls else fs.get("url"))
     fs_key = (cfg.get("meta_coin") or "").upper() or "COIN"
     fs_algo = (fs.get("algo") or "").lower()
-    fs_coin = {"url": fs.get("url"), "user": fs.get("user"), "pass": fs.get("pass"), "algo": fs.get("algo")}
+    fs_coin = {"url": fs.get("url"), "user": fs.get("user"), "pass": fs.get("pass"), "algo": fs.get("algo"),
+               "backup_urls": fs_urls[1:] or None}
     coins = {}
     inherited = False
     fs_krx = is_kryptex(fs.get("url")) or str(fs.get("user") or "").lower().startswith("krx")

@@ -57,7 +57,8 @@ Miner: **Custom** → *Setup miner config*:
 | Extra config arguments | your pools, coins and options, see below |
 
 With an empty *Extra config*, hiveswitch simply mines the flight sheet's coin (its pool,
-wallet and algo). As soon as *Extra config* has a pool line (`kryptex`, `zpool` or `pool`),
+wallet and algo). Several pools selected in the flight sheet: the first is the pool, the
+others its backups (see [Pool failover](#pool-failover)). As soon as *Extra config* has a pool line (`kryptex`, `zpool` or `pool`),
 the coins come from there and the flight sheet's pool and wallet are not used.
 
 ## Extra config

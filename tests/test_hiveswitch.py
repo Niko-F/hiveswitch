@@ -997,6 +997,17 @@ oc pearlhash core=180 core_lock=1860,1875,1875,1875 mem_lock=810 pl=280
         self.assertEqual(coins["RVN"]["pool_fee_pct"], 1.0)
         self.assertEqual(sorted(coins), ["RVN"])  # the flight sheet coin is not added
 
+    def test_flight_sheet_with_several_pools(self):
+        # HiveOS: one URL per line in CUSTOM_URL (rig2, a 2-pool flight sheet)
+        fs = dict(self.FS, url="stratum+ssl://fr.pearl.herominers.com:1200\nstratum+ssl://de.pearl.herominers.com:1200")
+        c = self.coins("option unit=eur", fs=fs)["PRL"]
+        self.assertEqual(c["url"], "stratum+ssl://fr.pearl.herominers.com:1200")
+        self.assertEqual(c["urls"], ["stratum+ssl://fr.pearl.herominers.com:1200",
+                                     "stratum+ssl://de.pearl.herominers.com:1200"])
+        c = self.coins("", fs=dict(self.FS, url=" stratum+ssl://prl-eu.kryptex.network:8048 \n"))["PRL"]
+        self.assertEqual(c["urls"][1:], ["stratum+ssl://prl.kryptex.network:8048",
+                                         "stratum+ssl://prl-us.kryptex.network:8048"])  # one pool: automatic backups
+
     def test_flight_sheet_without_pool_lines(self):
         coins = self.coins("oc pearlhash pl=280; option unit=eur")
         self.assertEqual(sorted(coins), ["PRL"])
