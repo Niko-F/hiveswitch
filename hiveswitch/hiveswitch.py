@@ -12,6 +12,7 @@ Standard library only, Python 3.8+ (HiveOS ships 3.10).
 """
 
 import argparse
+import collections
 import hashlib
 import json
 import logging
@@ -136,7 +137,7 @@ MINERS = {
         # nvidia-smi through PATH, which would report zero for temperatures, clocks, fans and power"
         "env": lambda binary: {"FORGE_CUBIN": os.path.dirname(binary),
                                "FORGE_SMI": shutil.which("nvidia-smi") or "/usr/bin/nvidia-smi"},
-        "strip_ansi": True,  # its terminal-restore codes reach the log even with --plain
+        # its terminal-restore codes reached the log even with --plain: every miner's output is cleaned now
         "algos": ["pearlhash", "quantus"],
         "opt_in": True,
         "args": lambda job, port: forge_args(job, port),
@@ -1441,16 +1442,40 @@ def strip_ansi(text):
     return ANSI_RE.sub("", text)
 
 
-def copy_output(src, dst):
-    """Copy a child's output to ours without escape codes, line by line, until it closes."""
+def copy_output(src, dst, tail=None):
+    """Copy a child's output to ours without escape codes, line by line, until it closes.
+    tail: a deque that keeps the last lines (to tell why a miner failed)."""
     try:
         for raw in iter(src.readline, b""):
             line = strip_ansi(raw.decode("utf-8", "replace")).replace("\r", "")
             if line.strip():
                 dst.write(line if line.endswith("\n") else line + "\n")
                 dst.flush()
+                if tail is not None:
+                    tail.append(line.strip())
     except (OSError, ValueError):
         pass
+
+
+# A miner's output line that says why it does not hash. Seen on rig2 (SRBMiner 3.9.2, FiroPoW on
+# RTX 3080 10 GB, 2026-12-04): "GPU0 not enough memory for epoch 1207 [firopow]".
+MINER_ERROR_RE = re.compile(r"not enough (?:gpu |video )?memory|out of memory|insufficient memory|error|fail|"
+                            r"cannot|can't|unable|invalid|unknown|unsupported|not supported|refused|denied|"
+                            r"unauthori[sz]ed|dead\b", re.I)
+MINER_NO_ERROR_RE = re.compile(r"\b0 (?:errors?|fail\w*)\b|\b(?:errors?|fail\w*|invalid)\s*[:=]?\s*0\b", re.I)  # counters at 0
+# Errors a retry does not fix while the GPUs stay the same (a GPU change clears the failures)
+MINER_ERROR_PERMANENT_RE = re.compile(r"not enough (?:gpu |video )?memory|out of memory|insufficient memory", re.I)
+
+
+def miner_error(lines):
+    """The miner's line that best says why it failed: the last memory error, else the last error
+    line, or None. lines: its last output lines, oldest first."""
+    lines = list(lines or [])
+    for pattern in (MINER_ERROR_PERMANENT_RE, MINER_ERROR_RE):
+        found = [line for line in lines if pattern.search(line) and not MINER_NO_ERROR_RE.search(line)]
+        if found:
+            return found[-1][:200]
+    return None
 
 
 STATS_PATHS = {"hiveos": "/hiveos", "srbminer": "/", "rigel": "/", "lolminer": "/", "forge": "/summary"}
@@ -1472,15 +1497,19 @@ class Child(object):
             env.update(self.adapter["env"](binary))
         log.info("starting %s for %s: %s", coin["miner"], coin["key"], " ".join(redact(cmd)))
         kwargs = {"preexec_fn": _child_preexec} if os.name == "posix" else {}
-        if self.adapter.get("strip_ansi"):
-            kwargs.update(stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        self.proc = subprocess.Popen(cmd, cwd=os.path.dirname(binary), env=env, **kwargs)
-        if self.adapter.get("strip_ansi"):
-            threading.Thread(target=copy_output, args=(self.proc.stdout, sys.stdout), daemon=True).start()
+        # its output goes through us: escape codes removed, last lines kept to tell why it failed
+        self.tail = collections.deque(maxlen=100)
+        self.proc = subprocess.Popen(cmd, cwd=os.path.dirname(binary), env=env, stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT, **kwargs)
+        threading.Thread(target=copy_output, args=(self.proc.stdout, sys.stdout, self.tail), daemon=True).start()
         self.started = time.time()
 
     def alive(self):
         return self.proc.poll() is None
+
+    def error_line(self):
+        """The miner's last output line that says what went wrong, or None."""
+        return miner_error(self.tail)
 
     def stop(self, timeout=15):
         if not self.alive():
@@ -2970,6 +2999,9 @@ class Daemon(object):
             failed = "; benchmark failed %d time%s, last %s ago" % (n, "s" if n > 1 else "", fmt_age(now - t)) if n else ""
             return False, "%s%s (autobench off: --bench %s)" % (why, failed, key)
         if n >= self.BENCH_MAX_FAILS:
+            f = (self.state.get("bench_failed") or {}).get(key) or {}
+            if f.get("why") and MINER_ERROR_PERMANENT_RE.search(f["why"]):
+                return False, "%s; given up, the miner said: %s (--bench %s to try again)" % (why, f["why"], key)
             return False, "%s; given up after %d failed benchmarks (--bench %s to try again)" % (why, n, key)
         if n and now - t < self.BENCH_RETRY_SEC:
             return False, "%s; benchmark failed, retry in %s" % (why, fmt_age(self.BENCH_RETRY_SEC - (now - t)))
@@ -3010,9 +3042,15 @@ class Daemon(object):
                 "due: " if needed else "", why, "  <- mining" if key == cur else ""))
         return "\n".join(out) + "\n"
 
-    def bench_failed(self, key, now):
+    def bench_failed(self, key, now, detail=None):
+        """Count a failed benchmark. detail: the miner's error line; one a retry cannot fix (not
+        enough GPU memory) stops the automatic retries at once. Returns the failures in a row."""
         n = self.bench_failures(key)[0] + 1
-        self.state.setdefault("bench_failed", {})[key] = {"n": n, "t": now, "pool": self.bench_pool(key)}
+        if detail and MINER_ERROR_PERMANENT_RE.search(detail):
+            n = max(n, self.BENCH_MAX_FAILS)
+        f = self.state.setdefault("bench_failed", {})[key] = {"n": n, "t": now, "pool": self.bench_pool(key)}
+        if detail:
+            f["why"] = detail
         return n
 
     def request_bench(self, key=None):
@@ -3114,8 +3152,13 @@ class Daemon(object):
             if key not in pending:
                 pending.append(key)
         else:
-            n = self.bench_failed(key, now)
-            if n >= self.BENCH_MAX_FAILS:
+            line = getattr(self.child, "error_line", lambda: None)() if self.child else None
+            if line:
+                error = "%s; the miner said: %s" % (error, line)
+            n = self.bench_failed(key, now, line)
+            if line and MINER_ERROR_PERMANENT_RE.search(line):
+                retry = "not enough GPU memory, no automatic retry (--bench %s to try again)" % key
+            elif n >= self.BENCH_MAX_FAILS:
                 retry = "%d failures in a row: no more automatic retries (--bench %s to try again)" % (n, key)
             else:
                 retry = "retrying in 24 h" if self.autobench != "off" else "--bench %s to try again" % key

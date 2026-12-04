@@ -265,6 +265,21 @@ class SrbMiner(unittest.TestCase):
         out = io.StringIO()
         hs.copy_output(io.BytesIO(b"\x1b[1mGPU3  share accepted\x1b[0m\r\n\x1b[?25h\n"), out)
         self.assertEqual(out.getvalue(), "GPU3  share accepted\n")
+        import collections
+        tail = collections.deque(maxlen=2)
+        hs.copy_output(io.BytesIO(b"a\nb\n\x1b[1mc\x1b[0m\n"), io.StringIO(), tail)
+        self.assertEqual(list(tail), ["b", "c"])
+
+    def test_miner_error(self):
+        # SRBMiner 3.9.2 output on rig2 (FiroPoW on RTX 3080 10 GB), shortened
+        lines = ["Connected to firopow.eu.mine.zpool.ca:1326 [firopow]",
+                 "GPU2 not enough memory for epoch 1207 [firopow]",
+                 "GPU0 not enough memory for epoch 1207 [firopow]",
+                 "Hashrate 0.00 H/s 299.0W", "Errors: 0", "GPU0 DEAD ? [0]"]
+        self.assertEqual(hs.miner_error(lines), "GPU0 not enough memory for epoch 1207 [firopow]")
+        self.assertEqual(hs.miner_error(lines[:1] + lines[3:]), "GPU0 DEAD ? [0]")
+        self.assertIsNone(hs.miner_error(["Connected", "Hashrate 0.00 H/s", "0 errors", "Rejected: 0"]))
+        self.assertIsNone(hs.miner_error([]))
 
     def test_legacy_measure_miner(self):
         auto = {"miner_auto": True}
@@ -667,6 +682,28 @@ class Benchmark(unittest.TestCase):
         self.assertEqual(d.child.coin["key"], "PRL")
         self.assertNotIn("RVN", d.state["measured"])
         self.assertIsNone(d.bench_needed(FakeChild.now, "PRL"))
+        self.assertEqual(d.bench_needed(FakeChild.now + d.BENCH_RETRY_SEC, "PRL"), "RVN")
+
+    def test_bench_failure_not_enough_memory(self):
+        # SRBMiner 3.9.2 on rig2 (FiroPoW, RTX 3080 10 GB): a retry would fail the same way
+        line = "2026-12-04 10:49:23 GPU0 not enough memory for epoch 1207 [firopow]"
+        FakeChild.error_line = lambda self: line
+        try:
+            d = self.run_bench(0.0)
+        finally:
+            del FakeChild.error_line
+        f = d.state["bench_failed"]["RVN"]
+        self.assertEqual((f["n"], f["why"]), (d.BENCH_MAX_FAILS, line))
+        self.assertIsNone(d.bench_needed(FakeChild.now + d.BENCH_RETRY_SEC, "PRL"))
+        self.assertIn("given up, the miner said: " + line, d.bench_info("RVN", FakeChild.now, "PRL")[1])
+
+    def test_bench_failure_other_error_retries(self):
+        FakeChild.error_line = lambda self: "Pool login failed"
+        try:
+            d = self.run_bench(0.0)
+        finally:
+            del FakeChild.error_line
+        self.assertEqual(d.state["bench_failed"]["RVN"]["n"], 1)
         self.assertEqual(d.bench_needed(FakeChild.now + d.BENCH_RETRY_SEC, "PRL"), "RVN")
 
     def measured(self, key, age_days):

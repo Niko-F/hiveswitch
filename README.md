@@ -312,6 +312,9 @@ will be benchmarked again.
 - A failed benchmark (no hashrate: GPU not supported, pool down) is retried after 24 h;
   after 3 failures in a row the coin is no longer retried automatically (`--bench COIN`
   still works, and a success starts the count again).
+- The log, the HiveOS message and `--bench-status` give the miner's own error line when it
+  printed one (e.g. `GPU0 not enough memory for epoch 1207 [firopow]`). A coin the GPUs lack
+  memory for is not retried automatically: a retry would fail the same way until the GPUs change.
 
 ## Profit ranking
 
