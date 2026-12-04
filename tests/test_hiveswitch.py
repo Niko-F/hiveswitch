@@ -2376,7 +2376,7 @@ class TuneDaemon(unittest.TestCase):
         hs.gpu_extra_readings = lambda: [(False, 60, 9501), (False, 61, 9501)]
         hs.gpu_locks = lambda: []
         try:
-            d.request_tune("ETC", None, "auto", minutes="1", validate="5")
+            d.request_tune("ETC", None, "auto", minutes="3", validate="5")
             d.begin_tune(self.clock[0])
             self.assertEqual(hs.normalize_oc(self.applied)["pl"], "320")  # no pl in the OC: the GPU default
             for _ in range(5000):
@@ -2398,6 +2398,9 @@ class TuneDaemon(unittest.TestCase):
         self.assertEqual(d.hashrate("ETC"), m["hs"])
         self.assertEqual(d.state["card_hints"]["mem_offset_fail"], [1400, 1400])
         self.assertEqual(d.state["tuned_oc"]["etchash"]["steps"], [["mem_offset", 100, 1]])
+        # steady hashrate: steps end after 60 s of measure instead of 3 min; the validation runs whole
+        self.assertTrue(all(st.get("early") for st in res["steps"] if st["phase"] not in ("validate",) and not st["event"]))
+        self.assertFalse(any(st.get("early") for st in res["steps"] if st["phase"] == "validate"))
         self.assertTrue(any("used from now on for etchash" in m for m in self.msgs))
         text = hs.tune_report(res)
         self.assertIn("Automatic tuning (perf): the algo needs the memory clock", text)
@@ -2424,6 +2427,16 @@ class TuneDaemon(unittest.TestCase):
         self.assertIsNone(entry)  # the 4th error: tuned OC dropped
         self.assertEqual(len(d.starts), 4)
         self.assertTrue(any("tuned OC dropped" in m for m in self.msgs))
+
+    def test_steady_hashrate(self):
+        d = self.d
+        n = d.TUNE_STEADY_SEC // d.TICK_SEC
+        r = {"samples": [[100.0] * n, [200.0] * n]}
+        self.assertTrue(d.tune_steady(r))
+        r["samples"][1] = [200.0] * (n // 2) + [201.0] * (n // 2)  # +0.5 %: still moving
+        self.assertFalse(d.tune_steady(r))
+        r["samples"][1] = [200.0] * (n - 1)  # not measured long enough
+        self.assertFalse(d.tune_steady(r))
 
     def test_lost_lock_is_set_again(self):
         d = self.d

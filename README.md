@@ -284,6 +284,9 @@ It runs:
    then **lower the power limit** (10 then 5 W per step, from the measured draw);
 5. one long **validation** run of the result; a GPU failing there goes one step back.
 
+Each step settles 1 min, then ends as soon as every GPU's hashrate is steady (its median over
+the last 30 s within 0.1 % of the 30 s before, after at least 1 min of measure), at most
+`--minutes` (3 by default): about 2 min per step instead of 4. The validation always runs whole.
 Climbing stops after 4 hours in all, then the validation runs. What a tuning learns about each
 card is kept for the next ones: a GPU that reached 65 C climbs by small steps from the start, and
 the memory offset that failed on another algo is approached by small steps. With the profit

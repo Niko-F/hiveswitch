@@ -2499,9 +2499,10 @@ def tune_report(r):
         out.append("Steps (per GPU: clock set / real clock, hashrate, power, temperature):")
         for st in steps:
             ev = st.get("event")
-            out.append("%s %s%s" % (hm(st.get("t")), st.get("phase"),
-                                    " - %s on GPU %s" % (ev, ",".join(map(str, st.get("bad") or [])) or "?")
-                                    if ev else ""))
+            out.append("%s %s%s%s" % (hm(st.get("t")), st.get("phase"),
+                                      " - %s on GPU %s" % (ev, ",".join(map(str, st.get("bad") or [])) or "?")
+                                      if ev else "",
+                                      " (steady after %d s)" % st["early"] if st.get("early") else ""))
             for i, v in enumerate(st.get("values") or []):
                 g = lambda k: (st.get(k) or [None] * (i + 1))[i] if i < len(st.get(k) or []) else None
                 h, w, c, m, lk = g("hs"), g("w"), g("temp"), g("mhz"), g("locks")
@@ -2574,6 +2575,9 @@ class Daemon(object):
     # failed a 60 min validation at a stable OC); a GPU computing wrong gives many more.
     TUNE_REJ_MIN = 3
     TUNE_REJ_PCT = 2.0
+    TUNE_MEASURE_MIN_SEC = 60  # automatic tuning: a step ends as soon as the hashrate is steady after
+    TUNE_STEADY_SEC = 60       # this long: every GPU's median of the last 30 s within
+    TUNE_STEADY_PCT = 0.1      # this % of the 30 s before (under half of OcTuner.MIN_GAIN)
     TUNE_AUTO_MAX_SEC = 4 * 3600  # automatic tuning: climbing ends after this, then the validation
     TUNE_HEAL_MAX = 3      # GPU errors with a tuned OC: one step back each time, then the tuned OC is dropped
     power_cost = 0.0           # per kWh in the fiat of unit= ($ by default), 0: not deducted (set in __init__)
@@ -4069,8 +4073,25 @@ class Daemon(object):
         if bad:
             return self.tune_round_done(now, bad, "no hashrate", restart=True)
         length = t["validate_sec"] if t["tuner"].phase == "validate" else t["measure_sec"]
-        if now - r["hashing"] >= self.TUNE_SETTLE_SEC + length:
+        measured = now - r["hashing"] - self.TUNE_SETTLE_SEC
+        if measured >= length:
             self.tune_round_done(now, set(), None, restart=False)
+        elif (t.get("what") == "auto" and t["tuner"].phase != "validate"
+              and measured >= self.TUNE_MEASURE_MIN_SEC and self.tune_steady(r)):
+            r["early"] = int(measured)  # steady hashrate: no need to measure the whole step
+            self.tune_round_done(now, set(), None, restart=False)
+
+    def tune_steady(self, r):
+        """True when every GPU's hashrate is steady: over the last TUNE_STEADY_SEC, the median of
+        the second half within TUNE_STEADY_PCT % of the first half's."""
+        n = max(4, int(self.TUNE_STEADY_SEC // self.TICK_SEC))
+        for x in r["samples"]:
+            if len(x) < n:
+                return False
+            a, b = median(x[-n:-n // 2]), median(x[-n // 2:])
+            if not a or abs(b - a) / a * 100 > self.TUNE_STEADY_PCT:
+                return False
+        return True
 
     def tune_rejects_failed(self, r, acc, rej):
         """True when the step's rejected shares (since the settle time) show an unstable GPU: at
@@ -4094,7 +4115,7 @@ class Daemon(object):
                            "w": [round(median(x)) if x else None for x in r["w"]],
                            "temp": [max(x) if x else None for x in r["temp"]],
                            "mhz": [round(median(x)) if x else None for x in r["mhz"]],
-                           "event": why, "bad": sorted(bad), "locks": r.get("locks") or [],
+                           "event": why, "bad": sorted(bad), "locks": r.get("locks") or [], "early": r.get("early"),
                            "relocked": r.get("relocked") or []})
         if tu.phase in ("base", "probe") and not why and not any(hs):
             return self.end_tune(None, "the miner gives no hashrate per GPU, cannot tune with it")
