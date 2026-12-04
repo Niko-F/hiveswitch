@@ -2991,15 +2991,23 @@ class Daemon(object):
         if self.bench_queue:
             out.append("Queued: %s" % ", ".join(self.bench_queue))
         out.append("")
+        r = self.ranking or {}
+        revs, price = r.get("revs") or {}, r.get("btc_usd")
+        # by profit, highest first; coins without a profit (not measured, no data) after them
+        keys = sorted(self.coins, key=lambda k: (k not in revs, -revs.get(k, 0)))
         width = max([len(k) for k in self.coins] + [4])
-        out.append("%-*s  %-12s  %-14s  %s" % (width, "coin", "algo", "hashrate", "next benchmark"))
-        for key, c in self.coins.items():
+        out.append("%-*s  %-12s  %-14s  %-12s  %-10s  %s" % (width, "coin", "algo", "hashrate", "profit",
+                                                            "last bench", "next benchmark"))
+        for key in keys:
+            c = self.coins[key]
             m = self.state["measured"].get(key) or {}
             hs = m.get("hs") if m.get("n", 0) >= self.MIN_SAMPLES else None
             needed, why = self.bench_info(key, now, cur)
-            out.append("%-*s  %-12s  %-14s  %s%s" % (width, key, c.get("algo") or "?",
-                                                    fmt_hashrate(hs) if hs else "-",
-                                                    "due: " if needed else "", why))
+            profit = self.units.money(revs[key], price, short=True) if key in revs else "-"
+            last = fmt_age(now - m["bench"]) + " ago" if m.get("bench") else "-"
+            out.append("%-*s  %-12s  %-14s  %-12s  %-10s  %s%s%s" % (
+                width, key, c.get("algo") or "?", fmt_hashrate(hs) if hs else "-", profit, last,
+                "due: " if needed else "", why, "  <- mining" if key == cur else ""))
         return "\n".join(out) + "\n"
 
     def bench_failed(self, key, now):

@@ -295,8 +295,9 @@ python3 /hive/miners/custom/hiveswitch/hiveswitch.py --bench-status
 ```
 
 A benchmark starts within a few seconds (after a running dev fee slot, if any); watch it
-with `tail -f /var/log/miner/custom/hiveswitch.log`. `--bench-status` lists every coin with
-its measured hashrate, when it was measured and when (and why) it will be benchmarked again.
+with `tail -f /var/log/miner/custom/hiveswitch.log`. `--bench-status` lists every coin, the
+most profitable first: algo, measured hashrate, profit, last benchmark, and when (and why) it
+will be benchmarked again.
 
 **Automatic benchmarks**: `option autobench=...` in *Extra config*, from the most discreet to the most precise:
 
@@ -441,7 +442,7 @@ All from the rig's shell (Hive Shell or SSH), while hiveswitch runs. `hs` below 
 |---|---|
 | `hs --bench RVN` | benchmark one coin now (about 5 min, on your pool) |
 | `hs --bench` | benchmark every coin, one after the other |
-| `hs --bench-status` | measured hashrate of every coin, and when and why it is benchmarked next |
+| `hs --bench-status` | every coin by profit, highest first: algo, hashrate, profit, last benchmark, next benchmark (and why) |
 
 **OC tuning** (see [Automatic OC tuning](#automatic-oc-tuning))
 

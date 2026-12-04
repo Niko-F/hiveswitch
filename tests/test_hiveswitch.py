@@ -760,6 +760,20 @@ class Benchmark(unittest.TestCase):
         self.assertIn("mining it: measured all the time", text)
         self.assertIn("measured 3 d ago, again in 27 d", text)
         self.assertIn("180.00 MH/s", text)
+        self.assertIn("<- mining", text)
+
+    def test_bench_status_by_profit(self):
+        d, now = self.d, FakeChild.now
+        d.start("PRL", "test")
+        self.measured("RVN", 3)
+        d.state["measured"]["RVN"]["bench"] = now - 2 * 3600
+        d.ranking = {"revs": {"PRL": 1e-5, "RVN": 6e-5}, "btc_usd": 100000.0}
+        lines = d.bench_status_text().splitlines()
+        rows = [l for l in lines if l.startswith(("PRL", "RVN"))]
+        self.assertTrue(rows[0].startswith("RVN") and rows[1].startswith("PRL"))  # highest profit first
+        self.assertIn("6.00$/d", rows[0])
+        self.assertIn("2 h ago", rows[0])
+        self.assertIn("last bench", "\n".join(lines))
 
     def test_gpu_change_resets(self):
         d = self.run_bench(180000.0)
