@@ -695,7 +695,7 @@ def substitute(text, worker):
 
 # Kryptex coins whose stratum was checked: ticker -> (algo, TCP port, host, miner).
 # host None = <ticker>.kryptex.network; miner None = first miner supporting the algo.
-# With a Kryptex account (krx...) in the flight sheet, the ticker alone is enough.
+# In Extra config: kryptex wallet=krxXXXX coins=RVN,ERG,...
 KRYPTEX_COINS = {
     "RVN": ("kawpow", 7031, None, None),
     "ETC": ("etchash", 7033, None, None),
@@ -711,14 +711,15 @@ KRYPTEX_COINS = {
     # TCP 7049 / SSL 8049, "wallet/worker or username/worker", auto-convert; KRig needs stratum+ssl on Kryptex.
     # Same chain as WhatToMine's QUANTUS (QPoW): block heights matched within 3 blocks.
     "QUANTUS": ("quantus", 8049, "qtc-eu", "krig"),
+    # Pearl: stratum+ssl://prl-eu.kryptex.network:8048 mined by KRig on rig2 since 2026-12-01
+    # (prl.kryptex.network:8048 took over as backup when prl-eu went down, 2026-12-02)
+    "PRL": ("pearlhash", 8048, "prl-eu", "krig"),
 }
-KRYPTEX_SSL_PORTS = {8049}  # shortcuts on a TLS port: stratum+ssl://
+KRYPTEX_SSL_PORTS = {8048, 8049}  # shortcuts on a TLS port: stratum+ssl://
 # Kryptex coins paid only to your own wallet (no auto-convert, so no Kryptex account login).
 # pool.kryptex.com/quai-kawpow, read from rig2 2026-12-03: "Wallet format: wallet/worker" only,
 # "Auto-convert: Coming soon / No"; a krx account gets "Invalid login".
 KRYPTEX_WALLET_ONLY = {"QUAI": "a QUAI wallet address (Kryptex recommends Pelagus Wallet)"}
-# Pools usable as POOL/COIN:wallet in Extra config
-POOL_NAMES = ("kryptex", "zpool")
 
 COIN_KEYS = {"algo": "algo", "url": "url", "user": "user", "wallet": "user", "pass": "pass", "password": "pass",
              "fee": "pool_fee_pct", "pool_fee": "pool_fee_pct", "pool_fee_pct": "pool_fee_pct",
@@ -758,9 +759,9 @@ def parse_notify(d):
             try:
                 out[name] = float(txt)
             except ValueError:
-                raise HiveSwitchError("notify close=%r: expected a percent, e.g. close=5, or off" % v)
+                raise HiveSwitchError("notify_close=%r: expected a percent, e.g. notify_close=5, or off" % v)
             if not 0 <= out[name] < 100:
-                raise HiveSwitchError("notify close=%r: expected a percent between 0 and 100" % v)
+                raise HiveSwitchError("notify_close=%r: expected a percent between 0 and 100" % v)
         elif name == "daily":
             txt = str(v).strip().lower()
             if txt in ("off", "no", "false", ""):
@@ -768,14 +769,14 @@ def parse_notify(d):
                 continue
             m = re.match(r"^(\d{1,2})(?:[:h](\d{2})?)?$", txt)
             if not m or int(m.group(1)) > 23 or int(m.group(2) or 0) > 59:
-                raise HiveSwitchError("notify daily=%r: expected a time of the rig's clock, e.g. daily=08:00, "
+                raise HiveSwitchError("notify_daily=%r: expected a time of the rig's clock, e.g. notify_daily=08:00, "
                                       "or off" % v)
             out[name] = (int(m.group(1)), int(m.group(2) or 0))
         else:
             try:
                 out[name] = to_bool(v)
             except ValueError:
-                raise HiveSwitchError("notify %s=%r: expected on or off" % (k, v))
+                raise HiveSwitchError("notify_%s=%r: expected on or off" % (k, v))
     return out
 # Automatic benchmarks, from the most discreet to the most precise
 AUTOBENCH_MODES = {
@@ -796,11 +797,6 @@ def autobench_mode(v):
         return "on" if to_bool(v) else "off"
     except ValueError:
         raise HiveSwitchError("autobench %r: expected %s" % (v, ", ".join(AUTOBENCH_MODES)))
-# Settings of older versions, now ignored (a config written for them keeps working)
-OLD_WORDS = {"benchnow": "benchmark a coin from the shell: hiveswitch.py --bench COIN",
-             "devfee_test": "removed"}
-
-
 def to_bool(v):
     if isinstance(v, bool):
         return v
@@ -811,23 +807,48 @@ def to_bool(v):
     raise ValueError("expected on/off, got %r" % v)
 
 
-def parse_simple_config(text):
-    """Extra config in the simple line syntax -> the JSON form used internally.
+def kryptex_coin(ticker):
+    """A Kryptex shortcut's coin definition (algo, url and its miner, not forced)."""
+    algo, port, host, miner = KRYPTEX_COINS[ticker]
+    c = {"algo": algo, "url": "stratum+%s://%s.kryptex.network:%d" % ("ssl" if port in KRYPTEX_SSL_PORTS else "tcp",
+                                                                      host or ticker.lower(), port)}
+    if miner and not (miner == "rigel" and not has_nvidia()):
+        c["miner"], c["miner_auto"] = miner, "kryptex"
+    return c
 
-    One setting per line (or separated by ';'), '#' starts a comment:
-        RVN                                         Kryptex coin, everything automatic
-        ERG:krxABC core=100 mem=2000                Kryptex coin on another Kryptex account
-        zpool/RVN:RAddress region=eu                every zpool algo, paid in RVN
-        FIRO firopow stratum+tcp://pool:3104 WALLET.%WORKER_NAME% fee=1 core=100 mem=2000 pl=300
-        PRL fee=1                                   options for the flight sheet coin
-        oc kawpow core=100 mem=2000 pl=300          OC for an algo (or a coin)
-        switch threshold=5 confirm=30 hold=60       switching options
-        auto_update off
+
+# option line: name -> (section, internal key)
+OPTION_KEYS = {
+    "unit": ("display", "unit"), "period": ("display", "period"),
+    "threshold": ("switch", "threshold_pct"), "confirm": ("switch", "confirm_minutes"),
+    "hold": ("switch", "min_hold_minutes"), "force": ("switch", "force_coin"),
+    "autobench": ("switch", "benchmark"), "power_cost": ("switch", "power_cost"),
+    "auto_update": ("auto_update", None),
+    "notify": ("notify", "*"), "notify_top": ("notify", "top"), "notify_switch": ("notify", "switch"),
+    "notify_new": ("notify", "new_coin"), "notify_bench": ("notify", "bench"),
+    "notify_close": ("notify", "close"), "notify_daily": ("notify", "daily"),
+}
+POOL_KEYS = {"kryptex": ("wallet", "coins", "fee"), "zpool": ("wallet", "pay", "region", "algos")}
+EXTRA_SYNTAX = ("kryptex wallet=krxXXXX coins=PRL,RVN fee=1 | zpool wallet=ADDRESS pay=RVN | "
+                "pool coin=FIRO algo=firopow url=stratum+tcp://HOST:PORT wallet=WALLET fee=1 | "
+                "coin QUANTUS miner=forge | option unit=eur notify_daily=08:00 | oc kawpow core=100 mem=2000 pl=280")
+
+
+def parse_simple_config(text):
+    """Extra config in the line syntax -> the JSON form used internally.
+
+    One setting per line (or separated by ';'), '#' starts a comment, options are key=value:
+        kryptex wallet=krxABC coins=PRL,RVN,ERG fee=1      Kryptex coins on one account
+        zpool wallet=RAddress pay=RVN region=eu            every zpool algo, paid in RVN
+        pool coin=FIRO algo=firopow url=stratum+tcp://pool:3104 wallet=W.%WORKER_NAME% fee=1
+        coin QUANTUS miner=forge fee=3                     options for one coin of a pool line
+        option unit=eur notify_daily=08:00 threshold=5     general options
+        oc kawpow,firopow core=100 mem=2000 pl=280         OC per algo (or per coin)
+    A line of another form (the syntax before 1.1.0) is skipped with a warning.
     """
-    algos = {a for m in MINERS.values() for a in m["algos"]}
     out = {"coins": {}, "oc": {}, "switch": {}}
-    oc_targets = {}
-    for n, raw in enumerate(re.split(r"[\n;]", text), 1):
+    oc_targets, coin_opts, ignored = {}, [], []
+    for raw in re.split(r"[\n;]", text):
         line = re.sub(r"(^|\s)#.*$", "", raw).strip()
         if not line:
             continue
@@ -835,122 +856,148 @@ def parse_simple_config(text):
             words = shlex.split(line)
         except ValueError as e:
             raise HiveSwitchError("Extra config, '%s': %s" % (line, e))
-        if len(words) > 1 and words[0].endswith(":") and "=" not in words[1]:
-            words = [words[0] + words[1]] + words[2:]  # "zpool/RVN: ADDRESS" -> "zpool/RVN:ADDRESS"
-        head, rest = words[0], words[1:]
-        kv = dict(w.split("=", 1) for w in rest if "=" in w and "://" not in w.split("=", 1)[0])
-        pos = [w for w in rest if not ("=" in w and "://" not in w.split("=", 1)[0])]
-        for w in [w for w in pos if w.lower() in OLD_WORDS] + [k for k in kv if k.lower() in OLD_WORDS]:
-            log.warning("Extra config, '%s': %r is no longer used, ignored (%s)", line, w, OLD_WORDS[w.lower()])
-        pos = [w for w in pos if w.lower() not in OLD_WORDS]
-        kv = {k: v for k, v in kv.items() if k.lower() not in OLD_WORDS}
+        head, rest = words[0].lower(), words[1:]
+        # "coins=PRL, RVN, NEXA": the words after a comma belong to the value before
+        merged = []
+        for w in rest:
+            if merged and "=" not in w and (merged[-1].endswith(",") or w.startswith(",")):
+                merged[-1] += w
+            else:
+                merged.append(w)
+        kv = {}
+        pos = []
+        for w in merged:
+            if "=" in w and "://" not in w.split("=", 1)[0]:
+                k, v = w.split("=", 1)
+                kv[k.lower()] = v
+            else:
+                pos.append(w)
 
-        def opts(table, what):
-            d = {}
-            for k, v in kv.items():
-                name = table.get(k.lower())
-                if not name:
-                    raise HiveSwitchError("Extra config, '%s': unknown %s option %r (known: %s)"
-                                          % (line, what, k, ", ".join(sorted(set(table)))))
-                d[name] = to_bool(v) if name in BOOL_KEYS else autobench_mode(v) if name == "benchmark" else v
-            return d
+        def fail(what):
+            raise HiveSwitchError("Extra config, '%s': %s" % (line, what))
 
-        m = re.match(r"^(?:(?P<pool>[a-z0-9_-]+)/)?(?P<coin>[a-z0-9-]+)(?::(?P<wallet>\S+))?$", head, re.I)
-        if m and (m.group("pool") or m.group("wallet")):
-            pool = (m.group("pool") or "").lower()
-            ticker, wallet = m.group("coin").upper(), m.group("wallet")
-            if pool and pool not in POOL_NAMES:
-                raise HiveSwitchError("Extra config, '%s': unknown pool %r (known: %s); write the full line "
-                                      "'COIN algo url wallet' for other pools" % (line, pool, ", ".join(POOL_NAMES)))
-            if pool == "zpool":
-                if not wallet or pos:
-                    raise HiveSwitchError("Extra config, '%s': write 'zpool/RVN:YOUR_RVN_ADDRESS [region=eu]'" % line)
-                zp = {"address": wallet, "currency": ticker}
-                for k, v in kv.items():
-                    if k.lower() == "region":
-                        zp["region"] = v.lower()
-                    elif k.lower() == "algos":
-                        zp["algos"] = [a for a in re.split(r"[,\s]+", v.lower()) if a]
-                    else:
-                        raise HiveSwitchError("Extra config, '%s': unknown zpool option %r (region, algos)"
-                                              % (line, k))
-                out["zpool"] = zp
-                continue
-            if ticker not in KRYPTEX_COINS:
-                raise HiveSwitchError("Extra config, '%s': no known pool for %s (shortcuts: %s); write the full "
-                                      "line 'COIN algo url wallet'" % (line, ticker, ", ".join(sorted(KRYPTEX_COINS))))
-            if pos:
-                raise HiveSwitchError("Extra config, '%s': only options (key=value) after %s" % (line, head))
-            head = ticker
-            if wallet:
-                kv.setdefault("wallet", wallet if ("/" in wallet or "." in wallet) else wallet + "/%WORKER_NAME%")
-        word = head.lower()
-        if word == "oc":
-            if len(pos) != 1:
-                raise HiveSwitchError("Extra config, '%s': write 'oc ALGO core=.. mem=.. pl=..'" % line)
-            oc_targets[pos[0]] = {k: v.replace(",", " ") for k, v in opts(OC_KEYS, "oc").items()}
-        elif word == "switch":
-            out["switch"].update(opts(SWITCH_KEYS, "switch"))
-        elif word == "notify":
-            notify = out.setdefault("notify", {})
-            for w in pos:  # "notify off": every optional message off, then key=value turns some back on
-                if w.lower() not in ("on", "off"):
-                    raise HiveSwitchError("Extra config, '%s': write 'notify top=on switch=on new=on bench=on "
-                                          "close=5 daily=08:00' (or notify off)" % line)
-                notify.update({k: w.lower() for k in ("top", "switch", "new_coin", "bench")})
-            for k, v in kv.items():
-                if k.lower() not in NOTIFY_KEYS:
-                    raise HiveSwitchError("Extra config, '%s': unknown notify option %r (known: %s)"
-                                          % (line, k, ", ".join(sorted(NOTIFY_KEYS))))
-                notify[NOTIFY_KEYS[k.lower()]] = v
-            parse_notify(notify)  # validates the values
-        elif word.split("=", 1)[0] in ("unit", "period"):
-            name = word.split("=", 1)[0]
-            value = head.split("=", 1)[1] if "=" in head else (pos[0] if pos else kv.get(name, ""))
-            out.setdefault("display", {})[name] = value
-            Units(**out["display"])  # validates the value
-        elif word == "zpool":
-            raise HiveSwitchError("Extra config, '%s': write 'zpool/RVN:YOUR_RVN_ADDRESS' "
-                                  "(or zpool/BTC:..., zpool/LTC:...)" % line)
-        elif word == "autobench" or word.startswith("autobench="):
-            value = head.split("=", 1)[1] if "=" in head else (pos[0] if pos else kv.get("autobench", "on"))
-            out["switch"]["benchmark"] = autobench_mode(value)
-        elif word.split("=", 1)[0] in ("power_cost", "electricity", "kwh"):
-            value = head.split("=", 1)[1] if "=" in head else (pos[0] if pos else "")
-            out["switch"]["power_cost"] = value
-        elif word in ("auto_update", "autoupdate", "update"):
-            out["auto_update"] = to_bool(pos[0] if pos else kv.get("auto_update", "on"))
-        else:
-            if not re.match(r"^[A-Za-z0-9_-]+$", head):
-                raise HiveSwitchError("Extra config, '%s': %r is not a coin ticker (write COIN, COIN:wallet "
-                                      "or POOL/COIN:wallet, without spaces)" % (line, head))
-            coin = opts(dict(COIN_KEYS, **{k: "oc:" + v for k, v in OC_KEYS.items()}), "coin")
-            oc = {k[3:]: v.replace(",", " ") for k, v in coin.items() if k.startswith("oc:")}
-            coin = {k: v for k, v in coin.items() if not k.startswith("oc:")}
-            if oc:
-                coin["oc"] = oc
-            for w in pos:
-                if "://" in w or re.match(r"^[\w.-]+\.[a-z]{2,}:\d+$", w, re.I):
-                    coin.setdefault("url", w)
-                elif w.lower() in algos and "algo" not in coin:
-                    coin["algo"] = w.lower()
-                elif "user" not in coin:
-                    coin["user"] = w
-                elif "pass" not in coin:
-                    coin["pass"] = w
+        def coin_fields(d, allowed):
+            c, oc = {}, {}
+            for k, v in d.items():
+                if k in OC_KEYS:
+                    oc[OC_KEYS[k]] = v.replace(",", " ")
+                elif k in COIN_KEYS and COIN_KEYS[k] in allowed:
+                    c[COIN_KEYS[k]] = v
                 else:
-                    raise HiveSwitchError("Extra config, '%s': too many values (%s)" % (line, w))
-            if "backup_urls" in coin:
-                coin["backup_urls"] = [u for u in re.split(r"[,\s]+", coin["backup_urls"])
-                                       if u and u.lower() not in ("none", "off")]
-            if "extra_args" in coin:
-                coin["extra_args"] = shlex.split(coin["extra_args"])
-            out["coins"].setdefault(head.upper(), {}).update(coin)
+                    fail("unknown option %r (known: %s)" % (k, ", ".join(sorted(
+                        [x for x in COIN_KEYS if COIN_KEYS[x] in allowed] + list(OC_KEYS)))))
+            if oc:
+                c["oc"] = oc
+            if "backup_urls" in c:
+                c["backup_urls"] = [u for u in re.split(r"[,\s]+", c["backup_urls"]) if u and u.lower() not in ("none", "off")]
+            if "extra_args" in c:
+                c["extra_args"] = shlex.split(c["extra_args"])
+            return c
+
+        def add_coin(ticker, c):
+            if ticker in out["coins"]:
+                fail("%s is already on another pool line" % ticker)
+            out["coins"][ticker] = c
+
+        if head == "kryptex":
+            if pos or not kv.get("wallet") or not kv.get("coins"):
+                fail("write 'kryptex wallet=krxXXXX coins=PRL,RVN,ERG [fee=1]'")
+            bad = [k for k in kv if k not in POOL_KEYS["kryptex"]]
+            if bad:
+                fail("unknown kryptex option %r (known: wallet, coins, fee; per coin: a 'coin' line)" % bad[0])
+            for ticker in [t.upper() for t in re.split(r"[,\s]+", kv["coins"]) if t]:
+                if ticker not in KRYPTEX_COINS:
+                    fail("%s is not a Kryptex shortcut (known: %s); use a 'pool' line for it"
+                         % (ticker, ", ".join(sorted(KRYPTEX_COINS))))
+                c = kryptex_coin(ticker)
+                c["user"] = kv["wallet"]
+                if not kv["wallet"].lower().startswith("krx") and not re.search(r"[/.]", kv["wallet"]):
+                    c["user"] += "/%WORKER_NAME%"  # own wallet (QUAI): Kryptex format wallet/worker
+                if "fee" in kv:
+                    c["pool_fee_pct"] = kv["fee"]
+                add_coin(ticker, c)
+        elif head == "zpool":
+            if pos or not kv.get("wallet") or not kv.get("pay"):
+                fail("write 'zpool wallet=YOUR_ADDRESS pay=RVN [region=eu] [algos=kawpow,firopow]'")
+            bad = [k for k in kv if k not in POOL_KEYS["zpool"]]
+            if bad:
+                fail("unknown zpool option %r (known: wallet, pay, region, algos)" % bad[0])
+            zp = {"address": kv["wallet"], "currency": kv["pay"].upper()}
+            if kv.get("region"):
+                zp["region"] = kv["region"].lower()
+            if kv.get("algos"):
+                zp["algos"] = [a for a in re.split(r"[,\s]+", kv["algos"].lower()) if a]
+            out["zpool"] = zp
+        elif head == "pool":
+            ticker = kv.pop("coin", "").upper()
+            if pos or not re.match(r"^[A-Z0-9_-]+$", ticker) or not kv.get("algo") or not kv.get("url") \
+                    or not (kv.get("wallet") or kv.get("user")):
+                fail("write 'pool coin=FIRO algo=firopow url=stratum+tcp://HOST:PORT wallet=WALLET [fee=1]'")
+            c = coin_fields(kv, set(COIN_KEYS.values()))
+            c["algo"] = c["algo"].lower()
+            add_coin(ticker, c)
+        elif head == "coin":
+            if len(pos) != 1 or not kv:
+                fail("write 'coin TICKER key=value ...', e.g. 'coin QUANTUS miner=forge'")
+            allowed = set(COIN_KEYS.values()) - {"algo", "url", "user", "pass"}
+            coin_opts.append((pos[0].upper(), coin_fields(kv, allowed), line))
+        elif head == "option":
+            if pos or not kv:
+                fail("write 'option key=value ...' (known: %s)" % ", ".join(OPTION_KEYS))
+            for k, v in kv.items():
+                if k not in OPTION_KEYS:
+                    fail("unknown option %r (known: %s)" % (k, ", ".join(OPTION_KEYS)))
+                section, name = OPTION_KEYS[k]
+                if section == "auto_update":
+                    out["auto_update"] = to_bool(v)
+                elif section == "display":
+                    out.setdefault("display", {})[name] = v
+                    Units(**out["display"])  # validates the value
+                elif section == "switch":
+                    out["switch"][name] = autobench_mode(v) if name == "benchmark" else v
+                elif name == "*":  # notify=off / on: the optional messages
+                    if v.lower() not in ("on", "off"):
+                        fail("notify=%r: on or off (one message: notify_top, notify_switch, notify_new, "
+                             "notify_bench, notify_close=5, notify_daily=08:00)" % v)
+                    out.setdefault("notify", {}).update({x: v.lower() for x in ("top", "switch", "new_coin", "bench")})
+                else:
+                    out.setdefault("notify", {})[name] = v
+            if "notify" in out:
+                parse_notify(out["notify"])  # validates the values
+        elif head == "oc":
+            if len(pos) != 1:
+                fail("write 'oc ALGO core=.. mem=.. pl=..' (several algos: oc etchash,ethash ...)")
+            bad = [k for k in kv if k not in OC_KEYS]
+            if bad:
+                fail("unknown oc option %r (known: %s)" % (bad[0], ", ".join(sorted(OC_KEYS))))
+            oc = {OC_KEYS[k]: v.replace(",", " ") for k, v in kv.items()}
+            for target in [t for t in pos[0].split(",") if t]:
+                oc_targets[target] = oc
+        else:
+            ignored.append(line)
+    for ticker, c, line in coin_opts:
+        if ticker not in out["coins"]:
+            raise HiveSwitchError("Extra config, '%s': %s is on no pool line (kryptex coins=..., or a "
+                                  "'pool coin=%s ...' line)" % (line, ticker, ticker))
+        oc = c.pop("oc", None)
+        out["coins"][ticker].update(c)
+        if oc:
+            out["coins"][ticker].setdefault("oc", {}).update(oc)
+    algos = {a for m in MINERS.values() for a in m["algos"]}
     for target, oc in oc_targets.items():
-        if target.upper() in out["coins"]:
+        if target.lower() not in algos and target.upper() in out["coins"]:  # "oc quantus": the algo
             out["coins"][target.upper()]["oc"] = oc
         else:
             out["oc"][target.lower()] = oc
+    if out["coins"] or out.get("zpool"):
+        out["pools"] = True
+    for line in ignored:
+        log.warning("Extra config, '%s': not a setting of this version, skipped. Lines start with kryptex, "
+                    "zpool, pool, coin, option or oc: %s", line, EXTRA_SYNTAX)
+    if ignored:
+        hive_message("warning", "hiveswitch: Extra config, %d line(s) of an older syntax skipped ('%s'). "
+                     "See the README, Extra config" % (len(ignored), ignored[0]))
+        out["ignored"] = ignored
     return out
 
 
@@ -1039,14 +1086,15 @@ def is_kryptex(url):
 
 
 def build_coins(cfg, worker):
-    """Coin definitions from the flight sheet config.
+    """Coin definitions from the Extra config, else from the flight sheet.
 
-    The flight sheet's own pool/wallet fields always define one coin. Extra
-    config (JSON) may add more with {"coins": {"EVR": {...}, ...}}. A coin there
-    without url/user (same key as the flight sheet coin, or same/no algo) takes
-    them from the flight sheet, e.g. {"coins": {"PRL": {"pool_fee_pct": 1}}}.
+    When the Extra config has pool lines (kryptex, zpool, pool), its coins are the coins
+    and the flight sheet's pool and wallet are not used. Otherwise the flight sheet's coin is
+    mined (and an Extra config in JSON may add coins without url/user that take them from it).
     """
     extra = cfg.get("extra") or {}
+    if extra.get("pools"):  # line syntax with kryptex/zpool/pool lines: the flight sheet's pool is not used
+        cfg = dict(cfg, flight_sheet={}, meta_coin=None, extra_only=True)
     fs = cfg.get("flight_sheet") or {}
     fs_key = (cfg.get("meta_coin") or "").upper() or "COIN"
     fs_algo = (fs.get("algo") or "").lower()
@@ -1067,7 +1115,7 @@ def build_coins(cfg, worker):
             # a ticker alone that is neither the flight sheet coin nor a Kryptex shortcut: it would
             # take the flight sheet's pool and mine that coin under another name
             log.warning("Extra config: %s skipped, no pool for it (Kryptex shortcuts: %s). Write "
-                        "'%s algo=ALGO url=stratum+tcp://POOL:PORT wallet=WALLET'", key,
+                        "'pool coin=%s algo=ALGO url=stratum+tcp://POOL:PORT wallet=WALLET'", key,
                         ", ".join(sorted(KRYPTEX_COINS)), key)
             continue
         if key != fs_key and not c.get("user") and fs_krx and is_kryptex(c.get("url")):
@@ -1075,8 +1123,8 @@ def build_coins(cfg, worker):
         if (key in KRYPTEX_WALLET_ONLY and is_kryptex(c.get("url"))
                 and str(c.get("user") or "").lower().startswith("krx")):
             log.warning("Extra config: %s skipped, Kryptex pays %s only to your own wallet, not to a Kryptex "
-                        "account (krx...: \"Invalid login\"). Write '%s:YOUR_%s_ADDRESS', with %s",
-                        key, key, key, key, KRYPTEX_WALLET_ONLY[key])
+                        "account (krx...: \"Invalid login\"). Write 'kryptex wallet=YOUR_%s_ADDRESS coins=%s', "
+                        "with %s", key, key, key, key, KRYPTEX_WALLET_ONLY[key])
             continue
         algo = (c.get("algo") or "").lower()
         if key == fs_key or ((not c.get("url") or not c.get("user")) and algo in ("", fs_algo)):
@@ -1089,7 +1137,7 @@ def build_coins(cfg, worker):
         same = [k for k, c in coins.items()
                 if substitute(c.get("url") or "", worker) == substitute(fs_coin["url"] or "", worker)
                 and substitute(c.get("user") or "", worker) == substitute(fs_coin["user"] or "", worker)]
-        if not same and (fs_coin["url"] or not coins):
+        if not same and (fs_coin["url"] or not (coins or cfg.get("extra_only"))):
             coins[fs_key] = fs_coin
     skipped = []
     for key, c in list(coins.items()):
@@ -2427,7 +2475,7 @@ class Daemon(object):
     CLOSE_REARM = 2.0  # a "close" message again once the gap went back over close x this
 
     def announce_close(self, now, revs, price, current=None):
-        """notify close=N: HiveOS message when the second coin comes within N % of the top coin.
+        """option notify_close=N: HiveOS message when the second coin comes within N % of the top coin.
         Once per pair of coins until the gap is back over 2 x N (no message for every check)."""
         pct = self.notify["close"]
         if not pct or len(revs) < 2:
@@ -2481,7 +2529,7 @@ class Daemon(object):
         return "%s | %s" % (head, ", ".join(parts))
 
     def announce_daily(self, now, revs, price, current=None):
-        """notify daily=HH:MM: the ranking as a HiveOS message once a day, at that time of the rig's clock."""
+        """option notify_daily=HH:MM: the ranking as a HiveOS message once a day, at that time of the rig's clock."""
         at = self.notify["daily"]
         if not at or not revs:
             return
@@ -2613,7 +2661,7 @@ class Daemon(object):
                 short = ", ".join(lines[:5]) + (" and %d more (see /profit)" % (len(lines) - 5)
                                                 if len(lines) > 5 else "")
                 parts.append("%s: %s" % (what % self.NEW_COIN_TOP, short))
-        log.info("not in your config: %s. To mine one, add it with a pool and wallet in Extra config "
+        log.info("not in your config: %s. To mine one, add it to a kryptex line or a pool line in Extra config "
                  "(and --bench it if its algo is new)", "; ".join(parts))
         if self.notify["new_coin"]:
             hive_message("info", "hiveswitch: not in your config, " + "; ".join(parts))
@@ -2673,7 +2721,7 @@ class Daemon(object):
             notes.append("Electricity deducted: GPU draw (nvidia-smi) at %g %s/kWh; ~ = not measured yet, "
                          "average of the other coins." % (self.power_cost, FIATS[self.units.fiat].strip()))
         else:
-            notes.append("Electricity not deducted (set power_cost=0.15 in Extra config, in %s/kWh)."
+            notes.append("Electricity not deducted (set 'option power_cost=0.15' in Extra config, in %s/kWh)."
                          % FIATS[self.units.fiat].strip())
         hist = []
         coin = self.history_coin()

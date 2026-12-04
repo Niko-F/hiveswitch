@@ -140,7 +140,7 @@ class BuildCoins(unittest.TestCase):
 
     def test_unknown_miner_skips_the_coin(self):
         cfg = {"flight_sheet": self.FS, "meta_coin": "PRL",
-               "extra": hs.parse_simple_config("QUANTUS fee=3 miner=newminer")}
+               "extra": hs.parse_simple_config("kryptex wallet=krxABC coins=PRL,QUANTUS fee=3; coin QUANTUS miner=newminer")}
         self.assertEqual(sorted(hs.build_coins(cfg, "Rig2")), ["PRL"])  # still mines PRL
 
     def test_errors(self):
@@ -217,7 +217,7 @@ class SrbMiner(unittest.TestCase):
         self.assertEqual(hs.miner_fee_pct("lolminer", "ubqhash", hero), 0.0)  # not published
         self.assertEqual(hs.coin_miner_fee({"miner": "srbminer", "algo": "quantus", "miner_fee_pct": 1.5}), 1.5)
         coins = hs.build_coins({"flight_sheet": {}, "meta_coin": None, "extra": hs.parse_simple_config(
-            "QUANTUS algo=quantus url=%s wallet=w fee=1 miner_fee=2.5" % hero)}, "w")
+            "pool coin=QUANTUS algo=quantus url=%s wallet=w fee=1 miner_fee=2.5" % hero)}, "w")
         self.assertEqual(coins["QUANTUS"]["miner_fee_pct"], 2.5)
         d = hs.Daemon.__new__(hs.Daemon)
         d.coins = {"Q": {"miner": "srbminer", "algo": "quantus", "url": hero}, "P": {"miner": "krig", "url": kx}}
@@ -273,7 +273,7 @@ class SrbMiner(unittest.TestCase):
         self.assertEqual(hs.legacy_miner({"algo": "quantus", "miner": "krig"}), "krig")  # miner= forced
         cfg = {"flight_sheet": {"url": "stratum+ssl://prl-eu.kryptex.network:8048", "user": "krx1/w",
                                 "algo": "pearlhash"}, "meta_coin": "PRL",
-               "extra": hs.parse_simple_config("QUANTUS fee=3; RVN")}
+               "extra": hs.parse_simple_config("kryptex wallet=krx1/w coins=PRL,QUANTUS,RVN; coin QUANTUS fee=3")}
         with mock.patch.object(hs, "has_nvidia", return_value=True):
             coins = hs.build_coins(cfg, "w")
         self.assertEqual(hs.legacy_miner(coins["QUANTUS"]), "srbminer")  # rig2: was stamped krig
@@ -934,31 +934,56 @@ class DaemonOverclock(unittest.TestCase):
 class SimpleConfig(unittest.TestCase):
     FS = {"url": "stratum+ssl://prl-eu.kryptex.network:8048", "user": "krxABC/%WORKER_NAME%", "pass": "x",
           "algo": "pearlhash"}
+    USER = """
+kryptex wallet=krxY4NG83J fee=3 coins=PRL, RVN, NEXA, ETC, XEL, ERG, CFX, ETHW, QUANTUS   # my account
+#zpool wallet=RRRYfS7od9dDHrVDfKCzm7RS5tUC7gdbya pay=RVN
+coin QUANTUS miner=forge
+coin RVN fee=1
+option unit=usd notify_daily=06:30 notify_close=5
+oc kawpow     core=100  mem=2000 pl=280
+oc etchash,ethash    core=1100 mem=1600 pl=280
+oc pearlhash core=180 core_lock=1860,1875,1875,1875 mem_lock=810 pl=280
+"""
 
     def coins(self, text, fs=None):
         return hs.build_coins({"flight_sheet": fs or self.FS, "extra": hs.parse_extra(text), "meta_coin": "PRL"},
                               "Rig2")
 
-    def test_kryptex_ticker_alone(self):
-        coins = self.coins("RVN")
-        self.assertEqual(sorted(coins), ["PRL", "RVN"])
-        self.assertEqual(coins["RVN"]["algo"], "kawpow")
-        self.assertEqual(coins["RVN"]["miner"], "srbminer")
+    def test_user_config(self):
+        e = hs.parse_extra(self.USER)
+        self.assertEqual(e["display"], {"unit": "usd"})
+        self.assertEqual(e["notify"], {"daily": "06:30", "close": "5"})
+        self.assertEqual(e["oc"]["ethash"], e["oc"]["etchash"])
+        self.assertEqual(e["oc"]["pearlhash"]["core_lock"], "1860 1875 1875 1875")
+        e = hs.parse_extra("kryptex wallet=krxA coins=QUANTUS; oc quantus core_lock=1560")
+        self.assertEqual(e["oc"]["quantus"], {"core_lock": "1560"})  # the algo, though QUANTUS is a coin
+        self.assertNotIn("oc", e["coins"]["QUANTUS"])
+        coins = self.coins(self.USER, fs={"url": "stratum+tcp://other:1", "user": "x", "algo": "kawpow"})
+        self.assertEqual(sorted(coins), ["CFX", "ERG", "ETC", "ETHW", "NEXA", "PRL", "QUANTUS", "RVN", "XEL"])
+        prl = coins["PRL"]  # from the kryptex line, not from the flight sheet
+        self.assertEqual(prl["url"], "stratum+ssl://prl-eu.kryptex.network:8048")
+        self.assertEqual(prl["user"], "krxY4NG83J/Rig2")
+        self.assertEqual(prl["miner"], "krig")
+        self.assertEqual(prl["pool_fee_pct"], 3.0)
+        self.assertEqual(coins["RVN"]["pool_fee_pct"], 1.0)
         self.assertEqual(coins["RVN"]["url"], "stratum+tcp://rvn.kryptex.network:7031")
-        self.assertEqual(coins["RVN"]["user"], "krxABC/Rig2")
+        self.assertEqual(coins["RVN"]["miner"], "srbminer")
+        self.assertEqual(coins["QUANTUS"]["miner"], "forge")
+        self.assertEqual(coins["QUANTUS"]["url"], "stratum+ssl://qtc-eu.kryptex.network:8049")
 
-    def test_full_line_and_options(self):
+    def test_pool_line_and_options(self):
         text = "\n".join([
-            "PRL fee=1   # the flight sheet coin",
-            "EPIC progpow_epic stratum+tcp://epic.pool.com:4000 WALLET.%WORKER_NAME% fee=1.5 backup=stratum+tcp://b:1",
+            "kryptex wallet=krxABC coins=PRL fee=1",
+            "pool coin=EPIC algo=progpow_epic url=stratum+tcp://epic.pool.com:4000 wallet=WALLET.%WORKER_NAME% "
+            "fee=1.5 backup=stratum+tcp://b:1",
             "oc kawpow core=100 mem=2000 pl=300",
             "oc EPIC core_lock=1500 mem=1000,900",
-            "switch threshold=8 hold=90 benchmark=off",
-            "auto_update off",
+            "option threshold=8 hold=90 autobench=off auto_update=off power_cost=0,18",
         ])
         e = hs.parse_extra(text)
         self.assertEqual(e["oc"], {"kawpow": {"core_offset": "100", "mem_offset": "2000", "pl": "300"}})
-        self.assertEqual(e["switch"], {"threshold_pct": "8", "min_hold_minutes": "90", "benchmark": "off"})
+        self.assertEqual(e["switch"], {"threshold_pct": "8", "min_hold_minutes": "90", "benchmark": "off",
+                                       "power_cost": "0,18"})
         self.assertIs(e["auto_update"], False)
         coins = self.coins(text)
         self.assertEqual(coins["PRL"]["pool_fee_pct"], 1.0)
@@ -967,16 +992,21 @@ class SimpleConfig(unittest.TestCase):
         self.assertEqual(coins["EPIC"]["oc"], {"core_lock": "1500", "mem_offset": "1000 900"})
 
     def test_oc_on_coin_line(self):
-        coins = self.coins("RVN kawpow stratum+tcp://rvn.kryptex.network:7031 krxABC/%WORKER_NAME% fee=1 "
-                           "core=100 mem=2000,1900 pl=300")
+        coins = self.coins("kryptex wallet=krxABC coins=RVN fee=1; coin RVN core=100 mem=2000,1900 pl=300")
         self.assertEqual(coins["RVN"]["oc"], {"core_offset": "100", "mem_offset": "2000 1900", "pl": "300"})
         self.assertEqual(coins["RVN"]["pool_fee_pct"], 1.0)
-        self.assertNotIn("core_offset", coins["RVN"])
+        self.assertEqual(sorted(coins), ["RVN"])  # the flight sheet coin is not added
 
-    def test_semicolons(self):
-        e = hs.parse_extra("RVN; oc kawpow mem=2000")
-        self.assertEqual(list(e["coins"]), ["RVN"])
-        self.assertEqual(e["oc"]["kawpow"], {"mem_offset": "2000"})
+    def test_flight_sheet_without_pool_lines(self):
+        coins = self.coins("oc pearlhash pl=280; option unit=eur")
+        self.assertEqual(sorted(coins), ["PRL"])
+        self.assertEqual(coins["PRL"]["user"], "krxABC/Rig2")
+
+    def test_old_lines_skipped(self):
+        with self.assertLogs("hiveswitch", "WARNING"):
+            e = hs.parse_extra("RVN fee=1\nkryptex wallet=krxABC coins=ERG\nnotify daily=08:00")
+        self.assertEqual(list(e["coins"]), ["ERG"])
+        self.assertEqual(e["ignored"], ["RVN fee=1", "notify daily=08:00"])
 
     def test_json_still_works(self):
         e = hs.parse_extra('{"coins": {"RVN": {}}, "oc": {"kawpow": {"pl": 300}}}')
@@ -984,14 +1014,16 @@ class SimpleConfig(unittest.TestCase):
         self.assertEqual(hs.parse_extra("  "), {})
 
     def test_errors(self):
-        for bad in ("oc kawpow speed=9", "switch fast=1", "RVN colour=red", "oc core=100",
-                    "EPIC a b c d", "switch benchmark=maybe", '{"coins": '):
+        for bad in ("oc kawpow speed=9", "option fast=1", "oc core=100", "option autobench=maybe",
+                    '{"coins": ', "kryptex wallet=krxA", "kryptex coins=RVN", "kryptex wallet=krxA coins=FOO",
+                    "kryptex wallet=krxA coins=RVN colour=red", "kryptex wallet=krxA coins=RVN; pool coin=RVN "
+                    "algo=kawpow url=stratum+tcp://h:1 wallet=W", "coin RVN fee=1",
+                    "kryptex wallet=krxA coins=RVN; coin RVN url=stratum+tcp://x:1",
+                    "pool coin=EPIC algo=progpow_epic url=stratum+tcp://epic.pool.com:4000",
+                    "pool coin=EPIC url=stratum+tcp://h:1 wallet=W", "option notify=maybe",
+                    "option notify_daily=25:00", "option unit=yen", "zpool wallet=R"):
             with self.assertRaises((hs.HiveSwitchError, ValueError), msg=bad):
                 hs.parse_extra(bad)
-
-    def test_non_kryptex_needs_user(self):
-        with self.assertRaises(hs.HiveSwitchError):
-            self.coins("EPIC progpow_epic stratum+tcp://epic.pool.com:4000")
 
 
 class UpdateOnBadConfig(unittest.TestCase):
@@ -1018,17 +1050,17 @@ class UpdateOnBadConfig(unittest.TestCase):
 
     def test_unreadable_config_tries_update(self):
         self.updated = True
-        self.run_main("RVN future_option=1")
+        self.run_main("option future_option=1")
         self.assertEqual(self.calls, ["update", "restart"])
 
     def test_no_update_available(self):
         self.updated = False
-        self.assertEqual(self.run_main("RVN future_option=1"), 1)
+        self.assertEqual(self.run_main("option future_option=1"), 1)
         self.assertEqual(self.calls, ["update"])
 
     def test_auto_update_off_respected(self):
         self.updated = True
-        self.assertEqual(self.run_main("RVN future_option=1; auto_update off"), 1)
+        self.assertEqual(self.run_main("option future_option=1; option auto_update=off"), 1)
         self.assertEqual(self.calls, [])
 
 
@@ -1084,12 +1116,13 @@ class NewMiners(unittest.TestCase):
         saved = hs.has_nvidia
         try:
             hs.has_nvidia = lambda: True
-            coins = hs.build_coins({"flight_sheet": fs, "extra": hs.parse_extra("ALPH; NEXA; RVN"),
+            coins = hs.build_coins({"flight_sheet": fs, "extra": hs.parse_extra("kryptex wallet=krxABC coins=PRL,ALPH,NEXA,RVN"),
                                     "meta_coin": "PRL"}, "R")
             self.assertEqual({k: c["miner"] for k, c in coins.items()},
                              {"PRL": "krig", "ALPH": "rigel", "NEXA": "rigel", "RVN": "srbminer"})
             hs.has_nvidia = lambda: False  # AMD rig: Rigel is NVIDIA only
-            coins = hs.build_coins({"flight_sheet": fs, "extra": hs.parse_extra("ALPH"), "meta_coin": "PRL"}, "R")
+            coins = hs.build_coins({"flight_sheet": fs, "extra": hs.parse_extra("kryptex wallet=krxABC coins=ALPH"),
+                                    "meta_coin": "PRL"}, "R")
             self.assertEqual(coins["ALPH"]["miner"], "lolminer")
         finally:
             hs.has_nvidia = saved
@@ -1110,10 +1143,11 @@ class Zpool(unittest.TestCase):
         hs.has_nvidia = self.saved
 
     def test_config_line(self):
-        e = hs.parse_extra("zpool/RVN:RAddr region=us algos=kawpow,firopow")
+        e = hs.parse_extra("zpool wallet=RAddr pay=RVN region=us algos=kawpow,firopow")
         self.assertEqual(e["zpool"], {"address": "RAddr", "currency": "RVN", "region": "us",
                                       "algos": ["kawpow", "firopow"]})
-        for bad in ("zpool", "zpool bc1q", "zpool/RVN", "zpool/RVN:a b", "zpool/RVN:a speed=1"):
+        for bad in ("zpool", "zpool bc1q", "zpool wallet=R", "zpool pay=RVN", "zpool wallet=a pay=RVN b",
+                    "zpool wallet=a pay=RVN speed=1"):
             with self.assertRaises(hs.HiveSwitchError):
                 hs.parse_extra(bad)
 
@@ -1157,7 +1191,7 @@ class DaemonZpool(unittest.TestCase):
         cfg = os.path.join(self.tmp, "config.json")
         with open(cfg, "w") as f:
             json.dump({"flight_sheet": {"url": "stratum+ssl://prl-eu.kryptex.network:8048", "user": "krx/w",
-                                        "algo": "pearlhash"}, "extra": "zpool/RVN:RAddr",
+                                        "algo": "pearlhash"}, "extra": "kryptex wallet=krx/w coins=PRL\nzpool wallet=RAddr pay=RVN",
                        "meta": '{"custom": {"coin": "PRL"}}'}, f)
         self.cfg = cfg
 
@@ -1167,7 +1201,8 @@ class DaemonZpool(unittest.TestCase):
     def test_notify_and_unit_read_from_config(self):
         with open(self.cfg) as f:
             raw = json.load(f)
-        raw["extra"] = "notify switch=off daily=07:30\nunit eur\nperiod h\npower_cost=0,21€"
+        raw["extra"] = ("kryptex wallet=krx/w coins=PRL\nzpool wallet=RAddr pay=RVN\n"
+                        "option notify_switch=off notify_daily=07:30 unit=eur period=h power_cost=0,21€")
         with open(self.cfg, "w") as f:
             json.dump(raw, f)
         d = hs.Daemon(self.cfg, 0)
@@ -1397,7 +1432,7 @@ class PoolShortcuts(unittest.TestCase):
         return hs.build_coins({"flight_sheet": self.FS, "meta_coin": "PRL", "extra": hs.parse_extra(text)}, "Rig2")
 
     def test_new_kryptex_coins(self):
-        c = self.coins("QUAI:0x00a1b2c3; ERG; CFX; ETHW")  # QUAI: own wallet only
+        c = self.coins("kryptex wallet=0x00a1b2c3 coins=QUAI; kryptex wallet=krxABC coins=ERG,CFX,ETHW")
         self.assertEqual(c["QUAI"]["url"], "stratum+tcp://quai-kawpow-eu.kryptex.network:7043")
         self.assertEqual(c["QUAI"]["miner"], "rigel")
         self.assertIn("stratum+tcp://quai-kawpow.kryptex.network:7043", c["QUAI"]["urls"])
@@ -1408,23 +1443,24 @@ class PoolShortcuts(unittest.TestCase):
         self.assertEqual(c["ETHW"]["user"], "krxABC/Rig2")
 
     def test_coin_wallet(self):
-        c = self.coins("ERG:krxOTHER core=100 mem=2000; kryptex/ETC:krxB/w2")
+        c = self.coins("kryptex wallet=krxOTHER coins=ERG; coin ERG core=100 mem=2000; kryptex wallet=krxB/w2 coins=ETC")
         self.assertEqual(c["ERG"]["user"], "krxOTHER/Rig2")
         self.assertEqual(c["ERG"]["oc"], {"core_offset": "100", "mem_offset": "2000"})
         self.assertEqual(c["ETC"]["user"], "krxB/w2")
         self.assertEqual(c["ETC"]["url"], "stratum+tcp://etc.kryptex.network:7033")
 
     def test_errors(self):
-        # a space after ':' (seen on a rig) is tolerated
-        self.assertEqual(hs.parse_extra("zpool/RVN: RAddr")["zpool"], {"address": "RAddr", "currency": "RVN"})
-        self.assertEqual(self.coins("ERG: krxB core=100")["ERG"]["user"], "krxB/Rig2")
-        for bad in ("FOO:wallet", "herominers/ZANO:Zx", "ERG:krx extra", "kryptex/FOO", "zpool/RVN:",
-                    "ZPOOL/RVN: x=1", "RV.N", "a/b/c:x"):
+        self.assertEqual(hs.parse_extra("zpool wallet=RAddr pay=rvn")["zpool"], {"address": "RAddr", "currency": "RVN"})
+        self.assertEqual(self.coins("kryptex wallet=krxB coins=ERG")["ERG"]["user"], "krxB/Rig2")
+        for bad in ("kryptex wallet=krxB coins=FOO", "kryptex wallet=krxB coins=ERG extra", "zpool wallet=R",
+                    "zpool wallet=R pay=RVN x=1", "pool coin=RV.N algo=kawpow url=stratum+tcp://h:1 wallet=W"):
             with self.assertRaises(hs.HiveSwitchError):
                 hs.parse_extra(bad)
 
 
 class BenchSettings(unittest.TestCase):
+    KRX = "kryptex wallet=krx coins=PRL,ETC"
+
     def setUp(self):
         import tempfile
         self.tmp = tempfile.mkdtemp()
@@ -1453,40 +1489,26 @@ class BenchSettings(unittest.TestCase):
         return hs.Daemon(cfg, 0)
 
     def test_parse(self):
-        for line in ("autobench=on", "autobench on", "autobench", "switch autobench=on"):
-            self.assertEqual(hs.parse_extra(line)["switch"]["benchmark"], "on", line)
-        self.assertEqual(hs.parse_extra("autobench=off")["switch"]["benchmark"], "off")
+        for v in ("on", "yes", "1"):
+            self.assertEqual(hs.parse_extra("option autobench=" + v)["switch"]["benchmark"], "on", v)
         for mode in ("new", "full", "off", "on"):
-            self.assertEqual(hs.parse_extra("autobench " + mode)["switch"]["benchmark"], mode)
+            self.assertEqual(hs.parse_extra("option autobench=" + mode)["switch"]["benchmark"], mode)
         with self.assertRaises(hs.HiveSwitchError):
-            hs.parse_extra("autobench sometimes")
-        # settings of older versions are ignored with a warning, the rest of the line still applies
-        with self.assertLogs(hs.log, "WARNING") as cm:
-            e = hs.parse_extra("ETC benchnow mem=2000; ERG:krxB benchnow; XEL; zpool/RVN:RAddr benchnow; "
-                               "switch devfee_test=on threshold=4")
-        self.assertIn("--bench COIN", cm.output[0])
-        self.assertEqual(e["coins"]["ETC"], {"oc": {"mem_offset": "2000"}})
-        self.assertEqual(e["coins"]["ERG"]["user"], "krxB/%WORKER_NAME%")
-        self.assertNotIn("benchnow", e["coins"]["ERG"])
-        self.assertEqual(e["zpool"], {"address": "RAddr", "currency": "RVN"})
-        self.assertEqual(e["switch"], {"threshold_pct": "4"})
+            hs.parse_extra("option autobench=sometimes")
 
     def test_auto_new_by_default(self):
-        self.assertEqual(self.daemon("ETC").autobench, "new")
-        d = self.daemon("ETC; autobench off")
+        self.assertEqual(self.daemon(self.KRX).autobench, "new")
+        d = self.daemon(self.KRX + "; option autobench=off")
         self.assertEqual(d.autobench, "off")
         d.start("PRL", "test")
         FakeChild.now += d.BENCH_AFTER_SEC + 1
         d.maybe_bench(FakeChild.now)
         self.assertIsNone(d.bench)
-        self.assertEqual(self.daemon("ETC; autobench=on").autobench, "on")
-        self.assertEqual(self.daemon("ETC; autobench full").autobench, "full")
-
-    def test_old_benchnow_queues_nothing(self):
-        self.assertEqual(self.daemon("ETC benchnow; XEL").bench_queue, [])
+        self.assertEqual(self.daemon(self.KRX + "; option autobench=on").autobench, "on")
+        self.assertEqual(self.daemon(self.KRX + "; option autobench=full").autobench, "full")
 
     def test_bench_from_shell(self):
-        d = self.daemon("ETC; XEL")
+        d = self.daemon("kryptex wallet=krx coins=PRL,ETC,XEL")
         self.assertEqual(d.request_bench("etc"), ["ETC"])
         d.start("PRL", "test")
         d.maybe_bench(FakeChild.now)  # right after the start, no 10 min wait
@@ -1668,15 +1690,16 @@ class NotifyOptions(unittest.TestCase):
         hs.hive_message = self.saved
 
     def test_config(self):
-        cfg = hs.parse_simple_config("notify off top=on close=5% daily=8:30\nunit eur\nperiod=month")
+        cfg = hs.parse_simple_config("option notify=off notify_top=on notify_close=5% notify_daily=8:30\n"
+                                     "option unit=eur period=month")
         self.assertEqual(cfg["display"], {"unit": "eur", "period": "month"})
         n = hs.parse_notify(cfg["notify"])
         self.assertEqual(n, {"top": True, "switch": False, "new_coin": False, "bench": False,
                              "close": 5.0, "daily": (8, 30)})
         self.assertEqual(hs.parse_notify(None), hs.NOTIFY_DEFAULTS)
         self.assertEqual(hs.parse_notify({"daily": "21h", "close": "off", "new": "no"})["daily"], (21, 0))
-        for bad in ("notify daily=25:00", "notify close=abc", "notify top=maybe", "notify loud=on",
-                    "unit yen", "period year", "notify sometimes"):
+        for bad in ("option notify_daily=25:00", "option notify_close=abc", "option notify_top=maybe",
+                    "option notify_loud=on", "option unit=yen", "option period=year", "option notify=sometimes"):
             with self.assertRaises(hs.HiveSwitchError, msg=bad):
                 hs.parse_simple_config(bad)
 
@@ -1744,25 +1767,26 @@ class KryptexWorker(unittest.TestCase):
     def test_worker_added_on_kryptex_only(self):
         cfg = {"flight_sheet": {"url": "stratum+tcp://rvn.kryptex.network:7031", "user": "krxABC", "algo": "kawpow"},
                "meta_coin": "RVN", "extra": hs.parse_extra(
-                   "PRL algo=pearlhash url=stratum+ssl://prl-eu.kryptex.network:8048 wallet=krxABC\n"
-                   "ETC wallet=krxABC/other\n"
-                   "FIRO firopow stratum+tcp://pool.woolypooly.com:3104 aFIROWALLET")}
+                   "kryptex wallet=krxABC coins=PRL,RVN\n"
+                   "kryptex wallet=krxABC/other coins=ETC\n"
+                   "pool coin=FIRO algo=firopow url=stratum+tcp://pool.woolypooly.com:3104 wallet=aFIROWALLET")}
         c = hs.build_coins(cfg, "Rig2")
-        self.assertEqual(c["RVN"]["user"], "krxABC/Rig2")   # flight sheet coin too
+        self.assertEqual(c["RVN"]["user"], "krxABC/Rig2")
         self.assertEqual(c["PRL"]["user"], "krxABC/Rig2")
         self.assertEqual(c["ETC"]["user"], "krxABC/other")  # worker given: kept
         self.assertEqual(c["FIRO"]["user"], "aFIROWALLET")  # other pool: untouched
 
     def test_quai_needs_a_wallet(self):
         fs = {"url": "stratum+ssl://prl-eu.kryptex.network:8048", "user": "krxABC", "algo": "pearlhash"}
-        for line in ("QUAI", "QUAI:krxOTHER"):  # Kryptex account: "Invalid login" on the QUAI pool
-            cfg = {"flight_sheet": fs, "meta_coin": "PRL", "extra": hs.parse_extra("RVN\n" + line)}
+        for line in ("kryptex wallet=krxABC coins=PRL,RVN,QUAI",  # Kryptex account: "Invalid login" on QUAI
+                     "kryptex wallet=krxABC coins=PRL,RVN; kryptex wallet=krxOTHER coins=QUAI"):
+            cfg = {"flight_sheet": fs, "meta_coin": "PRL", "extra": hs.parse_extra(line)}
             with self.assertLogs(hs.log, "WARNING") as cm:
                 c = hs.build_coins(cfg, "Rig2")
             self.assertEqual(sorted(c), ["PRL", "RVN"])
             self.assertIn("QUAI skipped, Kryptex pays QUAI only to your own wallet", cm.output[0])
-            self.assertIn("QUAI:YOUR_QUAI_ADDRESS", cm.output[0])
-        cfg = {"flight_sheet": fs, "meta_coin": "PRL", "extra": hs.parse_extra("QUAI:0x00a1b2c3")}
+            self.assertIn("kryptex wallet=YOUR_QUAI_ADDRESS coins=QUAI", cm.output[0])
+        cfg = {"flight_sheet": fs, "meta_coin": "PRL", "extra": hs.parse_extra("kryptex wallet=0x00a1b2c3 coins=QUAI")}
         c = hs.build_coins(cfg, "Rig2")
         self.assertEqual(c["QUAI"]["user"], "0x00a1b2c3/Rig2")
         self.assertEqual(c["QUAI"]["url"], "stratum+tcp://quai-kawpow-eu.kryptex.network:7043")
@@ -2165,8 +2189,8 @@ class NetProfit(unittest.TestCase):
         self.assertIn("+200.0%", why)
 
     def test_config(self):
-        self.assertEqual(hs.parse_simple_config("power_cost=0.15")["switch"], {"power_cost": "0.15"})
-        self.assertEqual(hs.parse_simple_config("switch power_cost=0,18")["switch"], {"power_cost": "0,18"})
+        self.assertEqual(hs.parse_simple_config("option power_cost=0.15")["switch"], {"power_cost": "0.15"})
+        self.assertEqual(hs.parse_simple_config("option power_cost=0,18")["switch"], {"power_cost": "0,18"})
 
     def daemon(self, cost=0.15):
         d = hs.Daemon.__new__(hs.Daemon)
@@ -2246,7 +2270,7 @@ class BareTicker(unittest.TestCase):
     def test_unknown_ticker_alone_is_skipped(self):
         cfg = {"flight_sheet": {"url": "stratum+ssl://prl-eu.kryptex.network:8048", "user": "krx1/w",
                                 "algo": "pearlhash"}, "meta_coin": "PRL",
-               "extra": hs.parse_simple_config("RVN; FOOCOIN; PRL fee=1; oc quantus core=150")}
+               "extra": {"coins": {"RVN": {}, "FOOCOIN": {}, "PRL": {"pool_fee_pct": 1}}}}  # JSON form
         coins = hs.build_coins(cfg, "w")
         self.assertEqual(sorted(coins), ["PRL", "RVN"])  # FOOCOIN would have mined PRL under its name
         self.assertEqual(coins["PRL"]["pool_fee_pct"], 1.0)
@@ -2254,7 +2278,7 @@ class BareTicker(unittest.TestCase):
     def test_kryptex_quantus(self):
         cfg = {"flight_sheet": {"url": "stratum+ssl://prl-eu.kryptex.network:8048", "user": "krx1/w",
                                 "algo": "pearlhash"}, "meta_coin": "PRL",
-               "extra": hs.parse_simple_config("QUANTUS fee=3")}
+               "extra": hs.parse_simple_config("kryptex wallet=krx1/w coins=PRL,QUANTUS; coin QUANTUS fee=3")}
         q = hs.build_coins(cfg, "w")["QUANTUS"]
         self.assertEqual((q["algo"], q["miner"], q["url"]),
                          ("quantus", "krig", "stratum+ssl://qtc-eu.kryptex.network:8049"))
