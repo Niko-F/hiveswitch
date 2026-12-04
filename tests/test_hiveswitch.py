@@ -1268,6 +1268,32 @@ class DaemonZpool(unittest.TestCase):
     def tearDown(self):
         hs.DATA_DIR, hs.http_get_json, hs.has_nvidia, hs.gpu_signature = self.saved
 
+    def write_extra(self, extra):
+        with open(self.cfg) as f:
+            raw = json.load(f)
+        raw["extra"] = extra
+        with open(self.cfg, "w") as f:
+            json.dump(raw, f)
+
+    def test_ban(self):
+        d0 = hs.Daemon(self.cfg, 0)
+        zp = sorted(k for k in d0.coins if k.startswith("ZP-"))
+        self.assertGreater(len(zp), 1)
+        self.write_extra("kryptex wallet=krx/w coins=PRL,RVN\nzpool wallet=RAddr pay=RVN\n"
+                         "option ban=%s,rvn,NOPE" % zp[0].lower())
+        with self.assertLogs(hs.log, "WARNING") as logs:
+            d = hs.Daemon(self.cfg, 0)
+        self.assertNotIn(zp[0], d.coins)
+        self.assertNotIn("RVN", d.coins)
+        self.assertIn("PRL", d.coins)
+        self.assertIn(zp[1], d.coins)
+        d.refresh_zpool()  # zpool algos added later stay banned
+        self.assertNotIn(zp[0], d.coins)
+        self.assertIn("NOPE matches no coin", "\n".join(logs.output))
+        self.write_extra("kryptex wallet=krx/w coins=PRL\noption ban=PRL")
+        with self.assertRaises(hs.HiveSwitchError):
+            hs.Daemon(self.cfg, 0)
+
     def test_notify_and_unit_read_from_config(self):
         with open(self.cfg) as f:
             raw = json.load(f)

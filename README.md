@@ -153,6 +153,7 @@ On one or several `option` lines:
 | `power_cost=0.15` | electricity price per kWh, in the currency of `unit`: the GPUs' draw on each coin is deducted from its profit (see [Profit ranking](#profit-ranking)). Not set: not deducted |
 | `threshold=5` `confirm=30` `hold=60` | switch only if the best coin leads by `threshold` % for `confirm` minutes, and never before `hold` minutes on a coin |
 | `force=RVN` | always mine this coin (to test it) |
+| `ban=ZP-FIROPOW,XEL` | never mine nor benchmark these coins (names as in `--bench-status`; zpool algos are `ZP-ALGO`) |
 | `autobench=new` | automatic benchmarks: `off`, `new` (default), `on`, `full`, see [Benchmarks](#benchmarks) |
 | `notify_daily=08:00` `notify_close=5` | HiveOS messages, see [HiveOS messages](#hiveos-messages) |
 | `notify_top=off` `notify_switch=off` `notify_new=off` `notify_bench=off` `notify=off` | turn messages off (`notify=off`: all four) |
@@ -315,6 +316,7 @@ will be benchmarked again.
 - The log, the HiveOS message and `--bench-status` give the miner's own error line when it
   printed one (e.g. `GPU0 not enough memory for epoch 1207 [firopow]`). A coin the GPUs lack
   memory for is not retried automatically: a retry would fail the same way until the GPUs change.
+  To drop such a coin from the list, `option ban=ZP-FIROPOW`.
 
 ## Profit ranking
 

@@ -828,7 +828,7 @@ OPTION_KEYS = {
     "unit": ("display", "unit"), "period": ("display", "period"),
     "threshold": ("switch", "threshold_pct"), "confirm": ("switch", "confirm_minutes"),
     "hold": ("switch", "min_hold_minutes"), "force": ("switch", "force_coin"),
-    "autobench": ("switch", "benchmark"), "power_cost": ("switch", "power_cost"),
+    "autobench": ("switch", "benchmark"), "power_cost": ("switch", "power_cost"), "ban": ("switch", "ban"),
     "auto_update": ("auto_update", None),
     "notify": ("notify", "*"), "notify_top": ("notify", "top"), "notify_switch": ("notify", "switch"),
     "notify_new": ("notify", "new_coin"), "notify_bench": ("notify", "bench"),
@@ -2107,6 +2107,19 @@ class Daemon(object):
         self.zpool_status = {}
         if self.zpool:
             self.refresh_zpool()
+        # option ban=ZP-FIROPOW,XEL: coins never mined nor benchmarked (zpool algos added later too)
+        ban = str((self.cfg["extra"].get("switch") or {}).get("ban") or "")
+        self.ban = {b.upper() for b in re.split(r"[,\s]+", ban) if b}
+        if self.ban:
+            banned = [k for k in list(self.coins) if k in self.ban]
+            for k in banned:
+                del self.coins[k]
+            if not self.coins:
+                raise HiveSwitchError("option ban=%s leaves no coin to mine" % ",".join(sorted(self.ban)))
+            log.info("option ban: not mined nor benchmarked: %s", ", ".join(sorted(self.ban)))
+            unknown = sorted(self.ban - set(banned))
+            if unknown:
+                log.warning("option ban: %s matches no coin (now)", ", ".join(unknown))
         opts = dict(self.cfg["extra"].get("switch") or {})
         opts.update(switch_opts or {})
         self.threshold = float(opts.get("threshold_pct", 5))
@@ -2196,7 +2209,7 @@ class Daemon(object):
             log.warning("zpool: cannot read %s (%s)", ZPOOL_STATUS_URL, e)
             return {}
         new = {k: c for k, c in zpool_coins(self.zpool, self.zpool_status, self.worker).items()
-               if k not in self.coins}
+               if k not in self.coins and k not in getattr(self, "ban", ())}
         if new:
             self.coins.update(new)
             log.info("zpool: %d algos paid in %s to %s: %s", len(new), self.zpool.get("currency") or "BTC",
