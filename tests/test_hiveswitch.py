@@ -813,6 +813,12 @@ class Benchmark(unittest.TestCase):
         self.assertIn("6.00$/d", rows[0])
         self.assertIn("2 h ago", rows[0])
         self.assertIn("last bench", "\n".join(lines))
+        self.assertEqual(rows[0].split()[2], "none")          # kawpow: no oc line, not the flight sheet's algo
+        self.assertEqual(rows[1].split()[2], "flight")        # PRL: the flight sheet OC
+        d.oc_by_algo["kawpow"] = {"core_offset": "100"}
+        self.assertEqual(d.bench_status_text().splitlines()[3].split()[2], "algo")
+        d.coins["RVN"]["oc"] = {"pl": "280"}
+        self.assertEqual(d.bench_status_text().splitlines()[3].split()[2], "coin")
 
     def test_gpu_change_resets(self):
         d = self.run_bench(180000.0)

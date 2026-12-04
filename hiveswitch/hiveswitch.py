@@ -3060,24 +3060,28 @@ class Daemon(object):
         # by profit, highest first; coins without a profit (not measured, no data) after them
         keys = sorted(self.coins, key=lambda k: (k not in revs, -revs.get(k, 0)))
         width = max([len(k) for k in list(self.coins) + list(self.banned)] + [4])
-        out.append("%-*s  %-12s  %-14s  %-12s  %-10s  %s" % (width, "coin", "algo", "hashrate", "profit",
-                                                            "last bench", "next benchmark"))
-        for key in keys:
-            c = self.coins[key]
+        fmt = "%-*s  %-12s  %-12s  %-14s  %-12s  %-10s  %s"
+
+        def oc_text(key, c):
+            """Which OC the coin gets: its coin line, its algo's oc line, the flight sheet's, or none."""
+            label = self.oc_for(dict(c, key=key))[0]
+            return {key: "coin", "hive": "flight sheet", "stock": "none"}.get(label, "algo")
+
+        def row(key, c, profit, nxt):
             m = self.state["measured"].get(key) or {}
             hs = m.get("hs") if m.get("n", 0) >= self.MIN_SAMPLES else None
+            last = fmt_age(now - m["bench"]) + " ago" if m.get("bench") else "-"
+            return fmt % (width, key, c.get("algo") or "?", oc_text(key, c), fmt_hashrate(hs) if hs else "-",
+                          profit, last, nxt)
+
+        out.append(fmt % (width, "coin", "algo", "oc", "hashrate", "profit", "last bench", "next benchmark"))
+        for key in keys:
             needed, why = self.bench_info(key, now, cur)
             profit = self.units.money(revs[key], price, short=True) if key in revs else "-"
-            last = fmt_age(now - m["bench"]) + " ago" if m.get("bench") else "-"
-            out.append("%-*s  %-12s  %-14s  %-12s  %-10s  %s%s%s" % (
-                width, key, c.get("algo") or "?", fmt_hashrate(hs) if hs else "-", profit, last,
-                "due: " if needed else "", why, "  <- mining" if key == cur else ""))
+            out.append(row(key, self.coins[key], profit, "%s%s%s" % (
+                "due: " if needed else "", why, "  <- mining" if key == cur else "")))
         for key in sorted(self.banned):
-            m = self.state["measured"].get(key) or {}
-            hs = m.get("hs") if m.get("n", 0) >= self.MIN_SAMPLES else None
-            out.append("%-*s  %-12s  %-14s  %-12s  %-10s  %s" % (
-                width, key, self.banned[key].get("algo") or "?", fmt_hashrate(hs) if hs else "-", "-",
-                fmt_age(now - m["bench"]) + " ago" if m.get("bench") else "-", "banned (option ban)"))
+            out.append(row(key, self.banned[key], "-", "banned (option ban)"))
         return "\n".join(out) + "\n"
 
     def bench_failed(self, key, now, detail=None):

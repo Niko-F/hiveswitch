@@ -451,7 +451,7 @@ All from the rig's shell (Hive Shell or SSH), while hiveswitch runs. `hs` below 
 |---|---|
 | `hs --bench RVN` | benchmark one coin now (about 5 min, on your pool) |
 | `hs --bench` | benchmark every coin, one after the other |
-| `hs --bench-status` | every coin by profit, highest first: algo, hashrate, profit, last benchmark, next benchmark (and why) |
+| `hs --bench-status` | every coin by profit, highest first: algo, OC used (`coin` or `algo` line, `flight sheet`, `none`), hashrate, profit, last benchmark, next benchmark (and why) |
 
 **OC tuning** (see [Automatic OC tuning](#automatic-oc-tuning))
 
