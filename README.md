@@ -264,7 +264,7 @@ their algo), best first, on your pool. An algo with an OC of yours is never touc
 - A tuning mines the coin for its whole length (about 1 to 3 hours) instead of the best one:
   that is why only the coins close to the top are tuned.
 
-The same by hand, for one coin: `hs --tune PRL --what auto` (`--goal perf` or `--goal eco` to
+The same by hand, for one coin: `hs --tune PRL --what auto` (`hs`: see [Commands](#commands); `--goal perf` or `--goal eco` to
 force the goal; `--from stock` to start from the stock clocks instead of the coin's OC, as if it
 had never been tuned). `--pl` is optional there: the OC's own power limit, else the GPUs' default one.
 It runs:
@@ -315,7 +315,7 @@ put in place of yours. A GPU or driver change forgets the tuned OCs and what was
 algo, while mining that coin on your pool. In Hive shell:
 
 ```
-python3 /hive/miners/custom/hiveswitch/hiveswitch.py --tune PRL --pl 280
+hs --tune PRL --pl 280
 ```
 
 - `--pl` (W) is required (except with `--what auto`): the power limit used during the whole tuning, never raised.
@@ -369,9 +369,9 @@ the profitability comparison.
 **From the shell** (Hive Shell or SSH), like the OC tuning:
 
 ```bash
-python3 /hive/miners/custom/hiveswitch/hiveswitch.py --bench RVN   # one coin
-python3 /hive/miners/custom/hiveswitch/hiveswitch.py --bench       # every coin, one after the other
-python3 /hive/miners/custom/hiveswitch/hiveswitch.py --bench-status
+hs --bench RVN   # one coin
+hs --bench       # every coin, one after the other
+hs --bench-status
 ```
 
 A benchmark starts within a few seconds (after a running dev fee slot, if any); watch it
@@ -438,8 +438,8 @@ Not compared (no hashrate yet, or no profitability data): QUAI, ERG
   averages of the coin mined; every hour of the last 48 h with:
 
 ```
-python3 /hive/miners/custom/hiveswitch/hiveswitch.py --history        # coin mined
-python3 /hive/miners/custom/hiveswitch/hiveswitch.py --history XEL    # another coin
+hs --history        # coin mined
+hs --history XEL    # another coin
 ```
 ```
 PRL profitability, day averages (BTC/day at your hashrate; $ at each hour's BTC price):
@@ -507,10 +507,10 @@ e.g. `https://github.com/Niko-F/hiveswitch/releases/download/v1.0.0/hiveswitch-1
 
 ## Commands
 
-All from the rig's shell (Hive Shell or SSH), while hiveswitch runs. hiveswitch installs two
-commands when it starts: `hiveswitch` and its short name `hs` (`hs` is left alone if the rig
-already has another command of that name). Both stand for
-`python3 /hive/miners/custom/hiveswitch/hiveswitch.py`.
+All from the rig's shell (Hive Shell, SSH, or the command box of the HiveOS web page), while
+hiveswitch runs. hiveswitch installs two commands when it starts (since 1.1.6): `hiveswitch`
+and its short name `hs` (`hs` is left alone if the rig already has another command of that
+name). Both stand for `python3 /hive/miners/custom/hiveswitch/hiveswitch.py`, which works too.
 
 **See what it does**
 
