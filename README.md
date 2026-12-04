@@ -18,7 +18,7 @@ of your coins, and shows the usual stats in HiveOS.
   to see what it does.
 - 1 % [developer fee](#developer-fee) to support the project.
 
-> Status: 1.0 — mining daily on a HiveOS rig with 4× RTX 3080 (KRig, SRBMiner-MULTI, Rigel).
+> Status: 1.1 — mining daily on a HiveOS rig with 4× RTX 3080 (KRig, SRBMiner-MULTI, Rigel).
 
 ## Supported miners and algorithms
 
