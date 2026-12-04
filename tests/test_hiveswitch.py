@@ -695,7 +695,7 @@ class Benchmark(unittest.TestCase):
         f = d.state["bench_failed"]["RVN"]
         self.assertEqual((f["n"], f["why"]), (d.BENCH_MAX_FAILS, line))
         self.assertIsNone(d.bench_needed(FakeChild.now + d.BENCH_RETRY_SEC, "PRL"))
-        self.assertIn("given up, the miner said: " + line, d.bench_info("RVN", FakeChild.now, "PRL")[1])
+        self.assertIn("autobanned, the miner said: " + line, d.bench_info("RVN", FakeChild.now, "PRL")[1])
 
     def test_bench_failure_other_error_retries(self):
         FakeChild.error_line = lambda self: "Pool login failed"
@@ -737,12 +737,13 @@ class Benchmark(unittest.TestCase):
             d.bench_failed("RVN", FakeChild.now)
             FakeChild.now += d.BENCH_RETRY_SEC
         self.assertIsNone(d.bench_needed(FakeChild.now, "PRL"))
-        self.assertIn("given up after 3", d.bench_info("RVN", FakeChild.now, "PRL")[1])
+        self.assertIn("autobanned after 3 failed benchmarks", d.bench_info("RVN", FakeChild.now, "PRL")[1])
         # by hand it still runs, and a success clears the failures
         d.state["bench_failed"]["OLD"] = 1000.0  # older format: a time
         self.assertEqual(d.bench_failures("OLD"), (1, 1000.0))
-        d.autobench = "off"  # failures shown in every mode
-        self.assertIn("benchmark failed 3 times", d.bench_info("RVN", FakeChild.now, "PRL")[1])
+        self.assertTrue(d.autobanned("RVN"))
+        d.autobench = "off"  # autobanned in every mode
+        self.assertIn("autobanned after 3", d.bench_info("RVN", FakeChild.now, "PRL")[1])
         d.autobench = "on"
         d.request_bench("RVN")
         d.start("PRL", "test")
@@ -753,6 +754,7 @@ class Benchmark(unittest.TestCase):
             d.child.khs = 180000.0
             d.tick_bench(FakeChild.now)
         self.assertEqual(d.bench_failures("RVN"), (0, 0))
+        self.assertFalse(d.autobanned("RVN"))  # a manual benchmark that works lifts the autoban
 
     def test_adaptive_warmup(self):
         d = self.d
@@ -1329,6 +1331,11 @@ class DaemonZpool(unittest.TestCase):
         revs = d.revenues()
         self.assertAlmostEqual(revs["ZP-KAWPOW"], hs.zpool_revenue(Zpool.STATUS["kawpow"], 181e6) * (1 - 0.85 / 100))  # SRBMiner fee
         self.assertIn("PRL", revs)
+        # too many failed benchmarks: autobanned, out of the ranking even with an older measurement
+        d.state["bench_failed"] = {"ZP-KAWPOW": {"n": d.BENCH_MAX_FAILS, "t": 1e12, "pool": d.bench_pool("ZP-KAWPOW")}}
+        self.assertNotIn("ZP-KAWPOW", d.revenues())
+        d.state["bench_failed"]["ZP-KAWPOW"]["pool"] = "another pool"  # its pool or wallet changed: back in
+        self.assertIn("ZP-KAWPOW", d.revenues())
 
     def test_unmeasured_coin_messages(self):
         d = hs.Daemon(self.cfg, 0)

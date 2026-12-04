@@ -2240,6 +2240,8 @@ class Daemon(object):
         self.wtm_configured = set()
         out = {}
         for key, c in self.coins.items():
+            if self.autobanned(key) and key != self.force:
+                continue  # too many failed benchmarks: out until a manual --bench succeeds
             hs = self.hashrate(key)
             if not hs:
                 if key == self.state.get("current"):
@@ -2984,6 +2986,11 @@ class Daemon(object):
             return f.get("n", 1), f.get("t", 0)
         return 1, f  # older versions: time of the last failure
 
+    def autobanned(self, key):
+        """Too many failed benchmarks in a row (or one a retry cannot fix): the coin is neither mined
+        nor benchmarked automatically until a manual --bench succeeds (or its pool or wallet changes)."""
+        return self.bench_failures(key)[0] >= self.BENCH_MAX_FAILS
+
     def bench_info(self, key, now, current=None):
         """(needed, reason) for the automatic benchmark of a coin, in the autobench mode."""
         if key == current:
@@ -3019,14 +3026,15 @@ class Daemon(object):
                     return False, "measured %s ago, not needed (%+.0f %% vs top)" % (fmt_age(age), (v / top - 1) * 100)
             why = "measured %s ago" % fmt_age(age)
         n, t = self.bench_failures(key)
-        if self.autobench == "off":
-            failed = "; benchmark failed %d time%s, last %s ago" % (n, "s" if n > 1 else "", fmt_age(now - t)) if n else ""
-            return False, "%s%s (autobench off: --bench %s)" % (why, failed, key)
         if n >= self.BENCH_MAX_FAILS:
             f = (self.state.get("bench_failed") or {}).get(key) or {}
             if f.get("why") and MINER_ERROR_PERMANENT_RE.search(f["why"]):
-                return False, "%s; given up, the miner said: %s (--bench %s to try again)" % (why, f["why"], key)
-            return False, "%s; given up after %d failed benchmarks (--bench %s to try again)" % (why, n, key)
+                return False, "autobanned, the miner said: %s (--bench %s to try again)" % (f["why"], key)
+            said = "; last error: %s" % f["why"] if f.get("why") else ""
+            return False, "autobanned after %d failed benchmarks%s (--bench %s to try again)" % (n, said, key)
+        if self.autobench == "off":
+            failed = "; benchmark failed %d time%s, last %s ago" % (n, "s" if n > 1 else "", fmt_age(now - t)) if n else ""
+            return False, "%s%s (autobench off: --bench %s)" % (why, failed, key)
         if n and now - t < self.BENCH_RETRY_SEC:
             return False, "%s; benchmark failed, retry in %s" % (why, fmt_age(self.BENCH_RETRY_SEC - (now - t)))
         return True, why
@@ -3187,13 +3195,14 @@ class Daemon(object):
                 error = "%s; the miner said: %s" % (error, line)
             n = self.bench_failed(key, now, line)
             if line and MINER_ERROR_PERMANENT_RE.search(line):
-                retry = "not enough GPU memory, no automatic retry (--bench %s to try again)" % key
+                retry = "not enough GPU memory: autobanned, not mined nor benchmarked (--bench %s to try again)" % key
             elif n >= self.BENCH_MAX_FAILS:
-                retry = "%d failures in a row: no more automatic retries (--bench %s to try again)" % (n, key)
+                retry = "%d failures in a row: autobanned, not mined nor benchmarked (--bench %s to try again)" % (n, key)
             else:
                 retry = "retrying in 24 h" if self.autobench != "off" else "--bench %s to try again" % key
             log.warning("benchmark %s failed: %s (%s)", key, error, retry)
-            hive_message("warning", "hiveswitch: benchmark %s failed: %s" % (key, error))
+            hive_message("warning", "hiveswitch: benchmark %s failed: %s%s" % (
+                key, error, "; autobanned (--bench %s to try again)" % key if n >= self.BENCH_MAX_FAILS else ""))
         save_json(self.state_path, self.state)
         self.last_eval = 0  # re-evaluate profitability with the new data
         self.start(b["back"], "after benchmark", record=False)

@@ -313,13 +313,14 @@ will be benchmarked again.
 | `autobench=full` | as `new`, plus every coin measured again after 7 days |
 
 - One coin at a time, once the current coin has run 10 minutes; never during an OC tuning.
-- A failed benchmark (no hashrate: GPU not supported, pool down) is retried after 24 h;
-  after 3 failures in a row the coin is no longer retried automatically (`--bench COIN`
-  still works, and a success starts the count again).
+- A failed benchmark (no hashrate: GPU not supported, pool down) is retried after 24 h.
+  After 3 failures in a row the coin is **autobanned**: neither mined nor benchmarked, shown
+  as `autobanned` in `--bench-status`. Only a manual `--bench COIN` that works lifts it (or a new
+  pool or wallet for that coin).
 - The log, the HiveOS message and `--bench-status` give the miner's own error line when it
   printed one (e.g. `GPU0 not enough memory for epoch 1207 [firopow]`). A coin the GPUs lack
-  memory for is not retried automatically: a retry would fail the same way until the GPUs change.
-  To drop such a coin from the list, `option ban=ZP-FIROPOW`.
+  memory for is autobanned at its first failure: a retry would fail the same way until the GPUs
+  change. To drop a coin from the list yourself, `option ban=ZP-FIROPOW`.
 
 ## Profit ranking
 
