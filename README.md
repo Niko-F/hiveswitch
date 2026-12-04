@@ -570,6 +570,8 @@ serves new installs, the versioned one the auto-update.
 
 hiveswitch mines 1 % of the time for the developer, in a short slot every 2 hours (about
 72 s), to support the project. Slots are written to the log and shown in `/status`.
+On a zpool algo, the slot mines the same algo on the same zpool server, paid in BTC to the
+developer; on any other coin, it mines Pearl (PRL) on Kryptex.
 
 ## License
 

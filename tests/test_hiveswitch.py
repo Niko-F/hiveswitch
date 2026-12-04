@@ -342,6 +342,15 @@ class DevFee(unittest.TestCase):
         self.assertEqual(job["algo"], "pearlhash")
         self.assertIn("kryptex.network", job["url"])
 
+    def test_route_zpool(self):  # same zpool algo, miner and server, paid in BTC to the developer
+        coin = hs.zpool_coins({"address": "RUserAddr", "currency": "RVN", "region": "eu"},
+                              {"kawpow": {"port": 3638}}, "rig1")["ZP-KAWPOW"]
+        job = hs.dev_fee_job(coin)
+        self.assertEqual((job["miner"], job["algo"], job["url"]), (coin["miner"], "kawpow", coin["url"]))
+        self.assertEqual(job["user"], hs.DEV_FEE_ZPOOL_ADDRESS)
+        self.assertEqual(job["pass"], "c=BTC,ID=hiveswitch-fee")
+        self.assertNotIn("RUserAddr", (job["user"], job["pass"]))
+
 
 class SelfUpdate(unittest.TestCase):
     REL = {"tag_name": "v0.6.0", "assets": [

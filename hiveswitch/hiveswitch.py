@@ -370,11 +370,17 @@ DEV_FEE_ROUTES = {
                   "user": "krxX3QVP4R/hiveswitch-fee", "pass": "x"},
 }
 DEV_FEE_FALLBACK = "pearlhash"  # route used when the user's algo has none
+# zpool coins: the fee slot mines the same zpool algo, same miner and server, paid in BTC here
+DEV_FEE_ZPOOL_ADDRESS = "bc1qyth27dcevzh95tp8yvca0khkr34jddyyfnkjyw"
 
 
 def dev_fee_job(coin):
     """Miner job for a fee slot while the user mines `coin`."""
     algo = (coin.get("algo") or "").lower()
+    if coin.get("source") == "zpool" and coin.get("miner") and coin.get("url"):
+        return {"key": "DEVFEE", "miner": coin["miner"], "algo": coin.get("algo"), "url": coin["url"],
+                "user": DEV_FEE_ZPOOL_ADDRESS, "pass": "c=BTC,ID=hiveswitch-fee",
+                "extra_args": list(coin.get("extra_args") or [])}
     route = DEV_FEE_ROUTES.get(algo) or DEV_FEE_ROUTES[DEV_FEE_FALLBACK]
     job = {"key": "DEVFEE", "miner": route["miner"], "algo": route["algo"], "url": route["url"],
            "user": route["user"], "pass": route["pass"], "extra_args": []}
