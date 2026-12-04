@@ -318,7 +318,11 @@ python3 /hive/miners/custom/hiveswitch/hiveswitch.py --tune PRL --pl 280
   it keeps **one step below** its last stable clock, as a safety margin.
 - The final values then run for the validation time. A GPU failing there goes one more step down.
 - Rejected shares fail a step only from 3 in the step and more than 2 % of its shares: miners
-  count the pool's stale shares as rejected, and one or two of them are normal.
+  count the pool's stale shares as rejected, and one or two of them are normal. With KRig,
+  SRBMiner and Rigel this is judged GPU by GPU from the miner's own counters, and one share the
+  GPU computed wrong (SRBMiner "compute error", Rigel "invalid") fails that GPU's step at once:
+  an unstable memory clock shows there before it crashes. lolMiner and ForgeMiner give no
+  per-GPU counters: the rig's total is used.
 - `--keep 0` (GPU indexes, e.g. `0,2`, in nvidia-smi order) leaves those GPUs at their starting
   value the whole time: for a card you know is unstable higher. A GPU error on it is reported,
   it is never lowered.

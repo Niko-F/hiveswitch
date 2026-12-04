@@ -314,6 +314,45 @@ def parse_forge_stats(d):
     return total / 1000.0, stats
 
 
+def gpu_shares(kind, d):
+    """Per-GPU share counters from a miner's API answer, for the OC tuning: {"bus": [PCI bus],
+    "rej": [shares the pool rejected], "err": [shares the GPU computed wrong, or None when the
+    miner does not count them]}, or None. Fields read on rig2 (2026-12-04):
+      KRig 1.8.2 GET /: devices[].pci_address "03:00.0" (hex bus), algorithms[0].shares
+        {accepted, stale, rejected} (stale apart: pool latency, not the GPU);
+      SRBMiner 3.9.2 GET /: gpu_devices[].{id, bus_id}, algorithms[0].gpu_rejected_shares.gpuN and
+        gpu_compute_errors.gpuN (no stale count: its rejected include stale shares);
+      Rigel 1.23.2 GET /: devices[].pci_address "03:0" (hex bus), solution_stat.<algo>.{accepted,
+        rejected, invalid}."""
+    try:
+        if kind == "krig":
+            devs = d.get("devices") or []
+            sh = [((x.get("algorithms") or [{}])[0].get("shares") or {}) for x in devs]
+            return {"bus": [int(str(x["pci_address"]).split(":")[0], 16) for x in devs],
+                    "acc": [int(x.get("accepted") or 0) for x in sh],
+                    "rej": [int(x.get("rejected") or 0) for x in sh], "err": None}
+        if kind == "srbminer":
+            algo = (d.get("algorithms") or [{}])[0]
+            ids = [x["id"] for x in d.get("gpu_devices") or []]
+            rej, err = algo.get("gpu_rejected_shares") or {}, algo.get("gpu_compute_errors")
+            acc = algo.get("gpu_accepted_shares") or {}
+            return {"bus": [int(x["bus_id"]) for x in d.get("gpu_devices") or []],
+                    "acc": [int(acc.get("gpu%d" % i) or 0) for i in ids],
+                    "rej": [int(rej.get("gpu%d" % i) or 0) for i in ids],
+                    "err": [int(err.get("gpu%d" % i) or 0) for i in ids] if isinstance(err, dict) else None}
+        if kind == "rigel":
+            algo = d.get("algorithm")
+            devs = [x for x in d.get("devices") or [] if x.get("selected", True)]
+            sol = [((x.get("solution_stat") or {}).get(algo) or {}) for x in devs]
+            return {"bus": [int(str(x["pci_address"]).split(":")[0], 16) for x in devs],
+                    "acc": [int(x.get("accepted") or 0) for x in sol],
+                    "rej": [int(x.get("rejected") or 0) for x in sol],
+                    "err": [int(x.get("invalid") or 0) for x in sol]}
+    except (KeyError, TypeError, ValueError, AttributeError, IndexError):
+        return None
+    return None
+
+
 # --------------------------------------------------------------------------- #
 # Developer fee
 # --------------------------------------------------------------------------- #
@@ -1547,6 +1586,16 @@ class Child(object):
         path = STATS_PATHS.get(self.adapter["stats"])
         try:
             return http_get_json("http://127.0.0.1:%d%s" % (self.port, path), timeout=3) if path else None
+        except Exception:
+            return None
+
+    def gpu_shares(self):
+        """Per-GPU share counters (see gpu_shares()), or None for a miner without them."""
+        kind = {"hiveos": "krig"}.get(self.adapter["stats"], self.adapter["stats"])
+        if kind not in ("krig", "srbminer", "rigel"):
+            return None
+        try:
+            return gpu_shares(kind, http_get_json("http://127.0.0.1:%d/" % self.port, timeout=3))
         except Exception:
             return None
 
@@ -4046,8 +4095,12 @@ class Daemon(object):
         acc = ar[0] if isinstance(ar, list) and ar and isinstance(ar[0], (int, float)) else None
         if now - r["hashing"] < self.TUNE_SETTLE_SEC:
             r["rej"], r["acc"] = rej, acc
+            self.tune_bad_shares(r, True)
             return
-        if self.tune_rejects_failed(r, acc, rej):
+        bad, why = self.tune_bad_shares(r, now - r["hashing"] < self.TUNE_SETTLE_SEC)
+        if bad:
+            return self.tune_round_done(now, bad, why, restart=False)
+        if r.get("gpu_shares") is None and self.tune_rejects_failed(r, acc, rej):
             return self.tune_round_done(now, set(), "rejected shares", restart=False)
         if now - (r.get("checked") or 0) >= self.TUNE_LOCK_CHECK_SEC:
             r["checked"] = now
@@ -4092,6 +4145,42 @@ class Daemon(object):
             if not a or abs(b - a) / a * 100 > self.TUNE_STEADY_PCT:
                 return False
         return True
+
+    def tune_bad_shares(self, r, settling):
+        """Per-GPU share counters (KRig, SRBMiner, Rigel): the GPUs to fail now, and why. A share the
+        GPU computed wrong (SRBMiner compute error, Rigel invalid share) fails it at once; rejected
+        shares (stale ones counted in, by SRBMiner) only from TUNE_REJ_MIN of them on that GPU in
+        the step and over TUNE_REJ_PCT % of its shares. While settling, only the starting counters are read. ({}, None) when fine."""
+        t = self.tune
+        if self.child is None or not hasattr(self.child, "gpu_shares"):
+            return set(), None
+        g = self.child.gpu_shares()
+        if not g:
+            if settling:
+                r["gpu_shares"] = None
+            return set(), None
+        idx = {b: i for i, b in enumerate(t["buses"])}
+        n = len(t["buses"])
+        cur = {"acc": [0] * n, "rej": [0] * n, "err": [0] * n if g.get("err") is not None else None}
+        for k, b in enumerate(g["bus"]):
+            if b in idx:
+                cur["acc"][idx[b]] = g["acc"][k]
+                cur["rej"][idx[b]] = g["rej"][k]
+                if cur["err"] is not None:
+                    cur["err"][idx[b]] = g["err"][k]
+        if settling or not r.get("gpu_shares"):
+            r["gpu_shares"] = cur
+            return set(), None
+        start = r["gpu_shares"]
+        if cur["err"] is not None and start.get("err") is not None:
+            bad = {i for i in range(n) if cur["err"][i] - start["err"][i] >= 1}
+            if bad:
+                return bad, "invalid shares"
+        d_rej = [cur["rej"][i] - start["rej"][i] for i in range(n)]
+        d_acc = [cur["acc"][i] - start["acc"][i] for i in range(n)]
+        bad = {i for i in range(n) if d_rej[i] >= self.TUNE_REJ_MIN
+               and d_rej[i] * 100.0 > self.TUNE_REJ_PCT * max(1, d_rej[i] + d_acc[i])}
+        return (bad, "rejected shares") if bad else (set(), None)
 
     def tune_rejects_failed(self, r, acc, rej):
         """True when the step's rejected shares (since the settle time) show an unstable GPU: at

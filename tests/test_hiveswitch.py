@@ -2438,6 +2438,43 @@ class TuneDaemon(unittest.TestCase):
         r["samples"][1] = [200.0] * (n - 1)  # not measured long enough
         self.assertFalse(d.tune_steady(r))
 
+    def test_gpu_shares_from_the_miners(self):
+        # answers of rig2 (2026-12-04), shortened
+        krig = {"devices": [
+            {"index": 0, "pci_address": "03:00.0", "algorithms": [{"name": "pearlhash", "shares": {"accepted": 35, "stale": 0, "rejected": 0}}]},
+            {"index": 2, "pci_address": "22:00.0", "algorithms": [{"name": "pearlhash", "shares": {"accepted": 44, "stale": 1, "rejected": 2}}]}]}
+        self.assertEqual(hs.gpu_shares("krig", krig), {"bus": [3, 34], "acc": [35, 44], "rej": [0, 2], "err": None})
+        srb = {"gpu_devices": [{"id": 0, "bus_id": 3}, {"id": 2, "bus_id": 34}],
+               "algorithms": [{"name": "phihash", "gpu_accepted_shares": {"gpu0": 4, "gpu2": 3},
+                               "gpu_rejected_shares": {"gpu0": 0, "gpu2": 1}, "gpu_compute_errors": {"gpu0": 0, "gpu2": 5}}]}
+        self.assertEqual(hs.gpu_shares("srbminer", srb), {"bus": [3, 34], "acc": [4, 3], "rej": [0, 1], "err": [0, 5]})
+        rigel = {"algorithm": "sha512256d", "devices": [
+            {"id": 0, "selected": True, "pci_address": "03:0", "solution_stat": {"sha512256d": {"accepted": 7, "rejected": 0, "invalid": 1}}},
+            {"id": 1, "selected": True, "pci_address": "22:0", "solution_stat": {"sha512256d": {"accepted": 13, "rejected": 0, "invalid": 0}}}]}
+        self.assertEqual(hs.gpu_shares("rigel", rigel), {"bus": [3, 34], "acc": [7, 13], "rej": [0, 0], "err": [1, 0]})
+        self.assertIsNone(hs.gpu_shares("lolminer", {}))
+        self.assertIsNone(hs.gpu_shares("krig", {"devices": [{"pci_address": "x"}]}))
+
+    def test_bad_shares_fail_one_gpu(self):
+        d = self.d
+        d.request_tune("PRL", "280")
+        d.begin_tune(self.clock[0])
+        counters = {"bus": [3, 34], "acc": [10, 10], "rej": [0, 0], "err": [0, 0]}
+        d.child.gpu_shares = lambda: {k: list(v) for k, v in counters.items()}
+        r = d.tune["round"]
+        self.assertEqual(d.tune_bad_shares(r, True), (set(), None))  # settling: starting counters
+        counters["err"] = [0, 1]  # GPU1 computed a share wrong
+        self.assertEqual(d.tune_bad_shares(r, False), ({1}, "invalid shares"))
+        counters["err"] = [0, 0]
+        counters["rej"], counters["acc"] = [3, 2], [12, 20]  # GPU0: 3 rejected of 5
+        self.assertEqual(d.tune_bad_shares(r, False), ({0}, "rejected shares"))
+        counters["rej"], counters["acc"] = [3, 0], [400, 400]  # 3 stale of 393: under 2 %
+        self.assertEqual(d.tune_bad_shares(r, False), (set(), None))
+        d.child.gpu_shares = lambda: None  # lolMiner, ForgeMiner: the rig's counters only
+        r2 = {}
+        d.tune_bad_shares(r2, True)
+        self.assertIsNone(r2["gpu_shares"])
+
     def test_lost_lock_is_set_again(self):
         d = self.d
         d.request_tune("PRL", "280")
