@@ -1635,8 +1635,71 @@ class AutoTune(unittest.TestCase):
         tu = hs.AutoTuner(base, 2, "eco", eco_score=lambda h, w: h * 1e-6 - w * 0.2)
         self.assertEqual(sim.tune(tu), "done")
         self.assertIn("lower pl", [n for n, _ in tu.stages])
-        self.assertNotIn("raise core", [n for n, _ in tu.stages])  # eco does not buy hashrate with watts
+        self.assertNotIn("lower mem", [n for n, _ in tu.stages])  # electricity price unknown (priced False)
+        self.assertLessEqual(int(hs.normalize_oc(tu.final_oc())["core_lock"]), 1875)  # watts cost more than they bring
         self.assertLess(int(hs.normalize_oc(tu.final_oc())["pl"]), 300)
+
+    def test_steps_decrease_and_no_step_cap(self):
+        # core-bound GPUs that fail above 2000 MHz: 30 MHz steps, then 15, up to the limit (no 10-step cap)
+        sim = SimGpus("core", core_max=2000)
+        base = {"core_lock": "1350", "mem_lock": "810", "pl": "400"}
+        tu = hs.AutoTuner(base, 2, "perf")
+        self.assertEqual(sim.tune(tu, rounds=400), "done")
+        final = int(hs.normalize_oc(tu.final_oc())["core_lock"].split()[0])
+        self.assertTrue(1965 <= final <= 1985, final)  # one fine step (15) below the last stable value
+        steps = [x for x in tu.tuners if x.field == "core_lock" and x.direction > 0][0]
+        self.assertEqual((steps.step, steps.fine), (30, 15))
+        self.assertGreater(steps.steps[0], 10)
+
+    def test_temperature_stops_the_climb(self):
+        tu = hs.OcTuner({"core_lock": "1500", "pl": "300"}, 2, "core", step=30, fine=15, max_steps=None)
+        self.assertEqual(tu.result([1e8, 1e8], w=[200, 200]), "next")           # base
+        self.assertEqual(tu.result([1.1e8, 1.1e8], w=[210, 210], temp=[71, 60]), "next")
+        self.assertEqual(tu.gstep, [15, 30])  # GPU0 hot: fine steps only
+        self.assertEqual(tu.result([1.2e8, 1.2e8], w=[220, 220], temp=[76, 60]), "next")
+        self.assertEqual((tu.state[0], tu.good[0]), ("max", 1530))  # 75 C reached: the hot step is not kept
+        self.assertIn("76 C", tu.why[0])
+
+    def test_hint_from_another_algo(self):
+        # GPU0 failed at +1400 on another algo: from +1000 on, 100 MHz steps only
+        tu = hs.OcTuner({"mem_offset": "800", "pl": "300"}, 2, "mem", step=200, fine=100, max_steps=None,
+                        near=[1400, None])
+        tu.result([1e8, 1e8])
+        self.assertEqual(tu.cur, [1000, 1000])
+        tu.result([1.1e8, 1.1e8])
+        self.assertEqual(tu.cur, [1100, 1200])
+
+    def test_time_budget_goes_to_validation(self):
+        sim = SimGpus("core", core_max=2100)
+        tu = hs.AutoTuner({"core_lock": "1350", "mem_lock": "810", "pl": "400"}, 2, "perf")
+        for _ in range(6):  # probe, then a few climbing steps
+            hsr, w, mhz, bad, capped = sim.run(tu.oc())
+            tu.result(hsr, bad, None, w=w, mhz=mhz, extra={"pcap": capped, "memutil": [50] * 2})
+        self.assertEqual(tu.stage_name, "raise core")
+        tu.time_up()
+        hsr, w, mhz, bad, capped = sim.run(tu.oc())
+        self.assertEqual(tu.result(hsr, bad, None, w=w, mhz=mhz), "next")
+        self.assertEqual(tu.stage_name, "validate")
+        self.assertIn("time budget", "\n".join(tu.summary()))
+
+    def test_lower_mem_only_with_the_electricity_price(self):
+        base = {"core_lock": "1500", "mem_offset": "1500", "pl": "300"}
+        score = lambda h, w: h * 1e-6 - w * 0.2
+        for priced in (False, True):
+            sim = SimGpus("core", core_max=2000, mem_max=12000)
+            tu = hs.AutoTuner(base, 2, "eco", eco_score=score, priced=priced)
+            self.assertEqual(sim.tune(tu, rounds=400), "done")
+            names = [n for n, _ in tu.stages]
+            self.assertEqual("lower mem" in names, priced)
+        self.assertLess(int(hs.normalize_oc(tu.final_oc())["mem_offset"].split()[0]), 1500)
+        self.assertGreaterEqual(int(hs.normalize_oc(tu.final_oc())["mem_offset"].split()[0]), 0)  # never below stock
+
+    def test_hints_found(self):
+        sim = SimGpus("memory", mem_max=11000)  # fails above +1500
+        tu = hs.AutoTuner({"pl": "400"}, 2, "perf")
+        self.assertEqual(sim.tune(tu, rounds=400), "done")
+        fail = tu.hints_found()["mem_offset_fail"]
+        self.assertTrue(all(v is not None and 1500 < v <= 1700 for v in fail), fail)
 
     def test_no_headroom_on_the_core(self):
         base = {"core_lock": "1875", "mem_lock": "810", "pl": "300"}
@@ -1681,34 +1744,55 @@ class AutoTune(unittest.TestCase):
         with self.assertRaises(hs.HiveSwitchError):
             d.request_tune("ETC", None, "core")  # a manual tuning still needs the power limit
 
-    def test_autotune_starts_once_per_algo(self):
+    def autotune_daemon(self):
         d = hs.Daemon.__new__(hs.Daemon)
-        d.coins = {"ETC": {"key": "ETC", "algo": "etchash"}, "PRL": {"key": "PRL", "algo": "pearlhash"}}
+        d.coins = {"PRL": {"key": "PRL", "algo": "pearlhash"}, "ETC": {"key": "ETC", "algo": "etchash"},
+                   "XEL": {"key": "XEL", "algo": "xelishashv3"}, "NEXA": {"key": "NEXA", "algo": "nexapow"}}
         d.state, d.state_path, d.oc_by_algo = {}, os.devnull, {"pearlhash": {"core_lock": "1875"}}
         d.cfg = {"flight_sheet": {"algo": "pearlhash"}}
-        d.autotune, d.bench, d.tune, d.tune_request, d.force = "eco", None, None, None, None
-        child = type("C", (), {"alive": lambda self: True, "coin": {"key": "ETC"}, "started": 0.0})()
-        d.child = child
+        d.autotune, d.bench, d.tune, d.tune_request, d.force = "on", None, None, None, None
+        d.power_cost = 0.0
+        # PRL on top (has an oc line), XEL at 80 % of it, ETC at 75 %, NEXA at 10 %
+        d.ranking = {"revs": {"PRL": 1.0, "XEL": 0.8, "ETC": 0.75, "NEXA": 0.1}}
+        d.child = type("C", (), {"alive": lambda self: True, "coin": {"key": "PRL"}, "started": 0.0})()
+        return d
+
+    def test_autotune_picks_the_coins_near_the_top(self):
+        d = self.autotune_daemon()
         saved = hs.has_nvidia, hs.save_json
         hs.has_nvidia, hs.save_json = (lambda: True), (lambda p, x: None)
         try:
-            d.maybe_autotune(100.0)  # mined 100 s only
+            d.maybe_autotune(100.0)  # the coin mined started 100 s ago only
             self.assertIsNone(d.tune_request)
             d.maybe_autotune(d.AUTOTUNE_AFTER_SEC + 1)
+            # not PRL (its oc line), XEL first (best), and the coin mined does not matter
             self.assertEqual((d.tune_request["key"], d.tune_request["what"], d.tune_request["goal"]),
-                             ("ETC", "auto", "eco"))
+                             ("XEL", "auto", "perf"))
             d.tune_request = None
             d.maybe_autotune(d.AUTOTUNE_AFTER_SEC + 2)
-            self.assertIsNone(d.tune_request)  # once per algo, even if it failed
-            child.coin = {"key": "PRL"}
+            self.assertEqual(d.tune_request["key"], "ETC")  # once per algo: XEL tried, ETC next
+            d.tune_request = None
             d.maybe_autotune(d.AUTOTUNE_AFTER_SEC + 3)
-            self.assertIsNone(d.tune_request)  # pearlhash has an oc line: never tuned automatically
+            self.assertIsNone(d.tune_request)  # NEXA earns too little to be worth a tuning
         finally:
             hs.has_nvidia, hs.save_json = saved
+
+    def test_autotune_goal_follows_the_electricity_price(self):
+        d = self.autotune_daemon()
+        self.assertEqual(d.tune_goal(), "perf")
+        self.assertEqual(d.tune_goal("option"), "perf")
+        d.power_cost = 0.2
+        self.assertEqual(d.tune_goal(), "eco")
+        d.autotune = "perf"  # forced by the option
+        self.assertEqual(d.tune_goal("option"), "perf")
+        self.assertEqual(d.tune_goal("eco"), "eco")
+        self.assertIn("auto eco", d.request_tune("ETC", None, "auto"))
 
     def test_autotune_option(self):
         e = hs.parse_extra("kryptex wallet=krxABC coins=ERG\noption autotune=eco")
         self.assertEqual(e["switch"]["autotune"], "eco")
+        e = hs.parse_extra("kryptex wallet=krxABC coins=ERG\noption autotune=on")
+        self.assertEqual(e["switch"]["autotune"], "on")
         with self.assertRaises(hs.HiveSwitchError):
             hs.parse_extra("kryptex wallet=krxABC coins=ERG\noption autotune=fast")
 
@@ -2306,12 +2390,40 @@ class TuneDaemon(unittest.TestCase):
         self.assertIsNone(res.get("error"))
         self.assertEqual(res["profile"]["kind"], "memory")
         tuned = d.state["tuned_oc"]["etchash"]["oc"]
-        self.assertEqual(tuned["mem_offset"], "1000")  # failed at 1400: one 200 MHz step below 1200
+        # 200 MHz steps up to 1200, 1400 fails: 100 MHz steps from 1200, 1300 brings nothing
+        self.assertEqual(tuned["mem_offset"], "1200")
         self.assertEqual(d.oc_for(d.coins["ETC"])[0], "tuned")
+        m = d.state["measured"]["ETC"]  # the validation's measure feeds the profit ranking at once
+        self.assertEqual((m["hs"], m["oc"]), ((9500 + 1200) * 1e4 * 2, d.oc_sig("ETC")))
+        self.assertEqual(d.hashrate("ETC"), m["hs"])
+        self.assertEqual(d.state["card_hints"]["mem_offset_fail"], [1400, 1400])
+        self.assertEqual(d.state["tuned_oc"]["etchash"]["steps"], [["mem_offset", 100, 1]])
         self.assertTrue(any("used from now on for etchash" in m for m in self.msgs))
         text = hs.tune_report(res)
         self.assertIn("Automatic tuning (perf): the algo needs the memory clock", text)
         self.assertIn("raise mem:", text)
+
+    def test_gpu_error_with_a_tuned_oc_steps_back(self):
+        d = self.d
+        d.coins["ETC"] = {"key": "ETC", "algo": "etchash", "urls": ["stratum+tcp://etc"], "miner": "srbminer"}
+        d.state["tuned_oc"] = {"etchash": {"oc": {"core_lock": "1100", "mem_offset": "2200 2200", "pl": "280"},
+                                           "steps": [["mem_offset", 100, 1], ["core_lock", 15, -1]]}}
+        d.state["measured"] = {"ETC": {"hs": 4e8, "n": 30, "oc": d.oc_sig("ETC"), "miner": "srbminer"}}
+        d.child = type("C", (), {"alive": lambda self: True, "coin": d.coins["ETC"]})()
+        d.oc_current, d.bench = "tuned", None
+        d.check_tuned_errors()
+        self.assertEqual(d.starts, [])  # no GPU error: nothing
+        for n in range(1, 5):
+            self.xids.append((float(n), "0000:22:00", 79))  # GPU1 (bus 34)
+            d.oc_current = "tuned"
+            d.check_tuned_errors()
+            entry = d.state.get("tuned_oc", {}).get("etchash")
+            if n <= d.TUNE_HEAL_MAX:  # the last raise (memory) one step back, on GPU1 only
+                self.assertEqual(entry["oc"]["mem_offset"], "2200 %d" % (2200 - 100 * n))
+                self.assertEqual(d.hashrate("ETC"), 4e8)  # measure kept for the new OC
+        self.assertIsNone(entry)  # the 4th error: tuned OC dropped
+        self.assertEqual(len(d.starts), 4)
+        self.assertTrue(any("tuned OC dropped" in m for m in self.msgs))
 
     def test_lost_lock_is_set_again(self):
         d = self.d
