@@ -1803,6 +1803,43 @@ def apply_oc(oc, label):
     return True
 
 
+COMMAND_DIR = "/usr/local/bin"  # in the PATH of the shell and of the HiveOS web command box (rig2)
+COMMAND_MARK = "# hiveswitch command"
+
+
+def install_commands(bindir=None):
+    """Shell commands `hiveswitch` and `hs` (hs only when no other hs command exists): run at
+    every start, also after a self-update (which does not go through h-run.sh). Only a file
+    of ours (marker line) is ever overwritten. Returns the names installed or kept."""
+    bindir = bindir or COMMAND_DIR
+    if os.name != "posix" or not os.path.isdir(bindir):
+        return []
+    body = '#!/bin/sh\n%s (made by hiveswitch)\nexec python3 %s "$@"\n' % (COMMAND_MARK, os.path.abspath(__file__))
+    done = []
+    for name in ("hiveswitch", "hs"):
+        path = os.path.join(bindir, name)
+        try:
+            if os.path.lexists(path):
+                with open(path) as f:
+                    cur = f.read()
+                if COMMAND_MARK not in cur:
+                    continue  # someone else's command
+                if cur == body:
+                    done.append(name)
+                    continue
+            elif name == "hs":
+                other = shutil.which("hs")
+                if other and os.path.dirname(os.path.abspath(other)) != os.path.abspath(bindir):
+                    continue
+            with open(path, "w") as f:
+                f.write(body)
+            os.chmod(path, 0o755)
+            done.append(name)
+        except (OSError, UnicodeDecodeError) as e:
+            log.warning("cannot install the %s command in %s (%s)", name, bindir, e)
+    return done
+
+
 # fields whose value can hang a GPU when raised (fatal Xid): kept per GPU in card_hints
 TUNE_FATAL_FIELDS = ("core_offset", "core_lock", "mem_offset", "mem_lock")
 
@@ -4787,6 +4824,7 @@ class Daemon(object):
 
     def run(self):
         log.info("hiveswitch %s, worker %s, coins: %s", VERSION, self.worker, ", ".join(self.coins))
+        install_commands()
         for key, c in self.coins.items():
             log.info("coin %s: %s via %s, user %s", key, c["algo"], c["url"], c["user"])
         for algo, oc in sorted(self.oc_by_algo.items()):

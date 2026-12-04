@@ -1,6 +1,7 @@
 import os
 import sys
 import json
+import tempfile
 import time
 import unittest
 from unittest import mock
@@ -2926,6 +2927,30 @@ class BareTicker(unittest.TestCase):
                          ("quantus", "krig", "stratum+ssl://qtc-eu.kryptex.network:8049"))
         self.assertEqual(q["user"], "krx1/w")
         self.assertEqual(q["pool_fee_pct"], 3.0)
+
+
+class ShellCommands(unittest.TestCase):
+    def test_install_commands(self):
+        d = tempfile.mkdtemp()
+        with mock.patch.object(hs.os, "name", "posix"), mock.patch.object(hs.shutil, "which", return_value=None):
+            self.assertEqual(hs.install_commands(d), ["hiveswitch", "hs"])
+            with open(os.path.join(d, "hs")) as f:
+                body = f.read()
+            self.assertIn(hs.COMMAND_MARK, body)
+            self.assertIn('hiveswitch.py "$@"', body)
+            with open(os.path.join(d, "hs"), "w") as f:  # an older one of ours: replaced
+                f.write("#!/bin/sh\n# hiveswitch command (made by h-run.sh)\nexec python3 /x/hiveswitch.py\n")
+            self.assertEqual(hs.install_commands(d), ["hiveswitch", "hs"])
+            with open(os.path.join(d, "hs")) as f:
+                self.assertEqual(f.read(), body)
+            with open(os.path.join(d, "hs"), "w") as f:  # someone else's hs: left alone
+                f.write("#!/bin/sh\necho mine\n")
+            self.assertEqual(hs.install_commands(d), ["hiveswitch"])
+            with open(os.path.join(d, "hs")) as f:
+                self.assertEqual(f.read(), "#!/bin/sh\necho mine\n")
+        d2 = tempfile.mkdtemp()
+        with mock.patch.object(hs.os, "name", "posix"), mock.patch.object(hs.shutil, "which", return_value="/usr/bin/hs"):
+            self.assertEqual(hs.install_commands(d2), ["hiveswitch"])  # another hs in the PATH
 
 
 class StuckGpu(unittest.TestCase):
