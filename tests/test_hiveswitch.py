@@ -2487,6 +2487,44 @@ class TuneDaemon(unittest.TestCase):
         with self.assertRaises(hs.HiveSwitchError):
             d.request_tune("PRL", None, "auto", start="zero")
 
+    def test_fatal_xid_ends_the_tune(self):
+        d = self.d
+        d.request_tune("PRL", "280", step="15", minutes="3", validate="30")
+        d.begin_tune(self.clock[0])
+        self.clock[0] += 5
+        d.tick_tune(self.clock[0])
+        self.xids.append((self.clock[0], "0000:22:00", 154))  # rig2: GPU Reset Required
+        d.tick_tune(self.clock[0] + 5)
+        self.assertIsNone(d.tune)
+        res = d.state["tune"]
+        self.assertIn("Xid 154", res["error"])
+        self.assertIn("reboot", res["error"])
+        self.assertEqual(res["steps"][-1]["event"], "GPU error (fatal)")
+        self.assertEqual(d.starts, ["PRL"])
+
+    def test_running_tune_is_saved_and_marked_interrupted(self):
+        d = self.d
+        d.request_tune("PRL", "280", step="15", minutes="3", validate="30")
+        d.begin_tune(self.clock[0])
+        for _ in range(200):  # a few steps
+            self.clock[0] += 5
+            d.tick_tune(self.clock[0])
+            if len(d.tune["steps"]) >= 2:
+                break
+        saved = d.state["tune"]
+        self.assertTrue(saved["running"])
+        self.assertEqual(len(saved["steps"]), 2)
+        self.assertIn("last", saved)
+        self.assertNotIn("final", saved)
+        # hiveswitch restarts (crash): the saved tune is marked interrupted, the report reads it
+        state = json.loads(json.dumps(d.state))
+        self.assertTrue(hs.mark_interrupted_tune(state))
+        self.assertNotIn("running", state["tune"])
+        self.assertIn("interrupted", state["tune"]["error"])
+        self.assertTrue(any("interrupted" in m for m in self.msgs))
+        self.assertFalse(hs.mark_interrupted_tune(state))  # only once
+        self.assertIn("interrupted", hs.tune_report(state["tune"]))
+
     def test_steady_hashrate(self):
         d = self.d
         n = d.TUNE_STEADY_SEC // d.TICK_SEC
@@ -2838,6 +2876,42 @@ class BareTicker(unittest.TestCase):
                          ("quantus", "krig", "stratum+ssl://qtc-eu.kryptex.network:8049"))
         self.assertEqual(q["user"], "krx1/w")
         self.assertEqual(q["pool_fee_pct"], 3.0)
+
+
+class StuckGpu(unittest.TestCase):
+    """rig2, PRL tune: GPU1 hung (Xid 119, 154), the miner ignored the stop and nvtool failed."""
+
+    def test_stop_never_raises(self):
+        class Proc(object):
+            pid, returncode = 4242, None
+
+            def wait(self, timeout=None):
+                raise hs.subprocess.TimeoutExpired("krig", timeout)
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+        c = hs.Child.__new__(hs.Child)
+        c.coin, c.proc = {"miner": "krig"}, Proc()
+        c.alive = lambda: True
+        with mock.patch.object(hs.os, "killpg", create=True):
+            c.stop(timeout=0)  # no exception: the daemon keeps running
+
+    def test_apply_oc_partial_failure(self):
+        calls = []
+
+        def run(cmd, **kw):
+            calls.append(cmd)
+            if len(calls) == 1:
+                raise hs.subprocess.TimeoutExpired(cmd, 60)
+            return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+        with mock.patch.object(hs.shutil, "which", return_value="/usr/bin/nvtool"), \
+                mock.patch.object(hs.subprocess, "run", run), \
+                self.assertLogs(hs.log, "WARNING") as logs:
+            self.assertFalse(hs.apply_oc({"core_lock": "1500", "pl": "280"}, "test"))
+        self.assertTrue(any("partly applied" in x for x in logs.output))
 
 
 if __name__ == "__main__":

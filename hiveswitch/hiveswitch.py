@@ -1573,12 +1573,21 @@ class Child(object):
                 self.proc.terminate()
             self.proc.wait(timeout)
         except subprocess.TimeoutExpired:
-            if os.name == "posix":
-                os.killpg(self.proc.pid, signal.SIGKILL)
-            else:
-                self.proc.kill()
-            self.proc.wait(5)
-        except ProcessLookupError:
+            # never raise: a miner stuck on a hung GPU (Xid 119/154 on rig2) ignored SIGTERM and
+            # the second wait killed the whole daemon
+            log.warning("%s (pid %d) did not stop in %d s: SIGKILL", self.coin["miner"], self.proc.pid, timeout)
+            try:
+                if os.name == "posix":
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                else:
+                    self.proc.kill()
+                self.proc.wait(10)
+            except subprocess.TimeoutExpired:
+                log.error("%s (pid %d) still alive after SIGKILL (stuck in the driver?), left behind",
+                          self.coin["miner"], self.proc.pid)
+            except OSError:
+                pass
+        except OSError:  # ProcessLookupError: already gone
             pass
 
     def raw_stats(self):
@@ -1761,14 +1770,35 @@ def apply_oc(oc, label):
             log.warning("OC %s: GPU count unknown (nvtool --gpucount, nvidia-smi -L), per-GPU OC NOT applied: %s",
                         label, oc_label(oc))
             return False
-    ok = True
+    failed = []
     for cmd in cmds:
-        r = subprocess.run([exe, "--quiet"] + cmd, capture_output=True, text=True, timeout=60)
-        if r.returncode != 0:
-            ok = False
-            log.warning("OC %s: nvtool %s failed: %s", label, " ".join(cmd), (r.stderr or r.stdout).strip()[:300])
+        try:
+            r = subprocess.run([exe, "--quiet"] + cmd, capture_output=True, text=True, timeout=60)
+            err = (r.stderr or r.stdout).strip()[:300] if r.returncode != 0 else None
+        except (subprocess.TimeoutExpired, OSError) as e:  # a hung GPU can block nvtool
+            err = str(e)
+        if err is not None:
+            failed.append(" ".join(cmd))
+            log.warning("OC %s: nvtool %s failed: %s", label, " ".join(cmd), err)
+    if failed:
+        log.warning("OC %s partly applied (%d of %d nvtool commands failed): %s", label, len(failed),
+                    len(cmds), oc_label(oc) or "driver defaults")
+        return False
     log.info("OC %s applied: %s", label, oc_label(oc) or "driver defaults")
-    return ok
+    return True
+
+
+def mark_interrupted_tune(state):
+    """At start: a tuning saved as running (saved after each step) was cut short by a restart of
+    hiveswitch (crash, reboot). Mark it so; returns True if it was."""
+    tune = state.get("tune")
+    if not (isinstance(tune, dict) and tune.pop("running", None)):
+        return False
+    tune["error"] = "interrupted (hiveswitch restarted during the tuning)"
+    tune.pop("final", None)
+    log.warning("OC tune %s was interrupted by a restart of hiveswitch; see --tune-status", tune.get("coin"))
+    hive_message("warning", "hiveswitch: OC tuning of %s interrupted (hiveswitch restarted)" % tune.get("coin"))
+    return True
 
 
 XID_RE = re.compile(r"^\[\s*([\d.]+)\].*NVRM: Xid \(PCI:([0-9a-fA-F:.]+)\): (\d+)")
@@ -2759,7 +2789,10 @@ class Daemon(object):
     TUNE_STEADY_SEC = 60       # this long: every GPU's median of the last 30 s within
     TUNE_STEADY_PCT = 0.1      # this % of the 30 s before (under half of OcTuner.MIN_GAIN)
     TUNE_AUTO_MAX_SEC = 4 * 3600  # automatic tuning: climbing ends after this, then the validation
-    TUNE_HEAL_MAX = 3      # GPU errors with a tuned OC: one step back each time, then the tuned OC is dropped
+    # Xids after which a GPU stays broken until a reboot (NVIDIA Xid catalog: 79 fallen off the
+    # bus, 119/120 GSP timeout/error, 154 reset required; rig2 PRL tune: 13 -> 119 -> 154)
+    XID_FATAL = (79, 119, 120, 154)
+    TUNE_HEAL_MAX = 3     # GPU errors with a tuned OC: one step back each time, then the tuned OC is dropped
     power_cost = 0.0           # per kWh in the fiat of unit= ($ by default), 0: not deducted (set in __init__)
     units = DEFAULT_UNITS      # profit display (set in __init__)
     notify = NOTIFY_DEFAULTS   # optional HiveOS messages (set in __init__)
@@ -2805,6 +2838,7 @@ class Daemon(object):
         self.state_path = os.path.join(DATA_DIR, "state.json")
         self.state = load_json(self.state_path, {})
         self.state.setdefault("measured", {})
+        mark_interrupted_tune(self.state)
         self.api_port = api_port
         self.child = None
         self.stopping = False
@@ -4216,6 +4250,13 @@ class Daemon(object):
             idx = {b: i for i, b in enumerate(t["buses"])}
             bad = {idx[xid_bus(pci)] for _, pci, _ in new if xid_bus(pci) in idx}
             log.warning("OC tune: GPU error %s", ", ".join("Xid %d on %s" % (c, p) for _, p, c in new))
+            fatal = [(p, c) for _, p, c in new if c in self.XID_FATAL]
+            if fatal:  # the GPU is gone until a reboot: another step would only make it worse
+                t["steps"].append({"t": now, "phase": t["tuner"].phase, "values": list(t["tuner"].cur),
+                                   "hs": [None] * len(t["buses"]), "event": "GPU error (fatal)",
+                                   "bad": sorted(bad)})
+                return self.end_tune(None, "%s: the GPU needs a reboot of the rig" % ", ".join(
+                    "Xid %d on %s" % (c, p) for p, c in fatal))
             return self.tune_round_done(now, bad, "GPU error", restart=True)
         if not self.child.alive():
             return self.tune_round_done(now, set(), "miner exited", restart=True)
@@ -4365,7 +4406,26 @@ class Daemon(object):
             return self.end_tune("done", None)
         if action == "abort":
             return self.end_tune(None, tu.error)
+        self.save_running_tune(now)
         self.tune_apply(now, restart=restart)
+
+    def save_running_tune(self, now):
+        """Save the running tuning after each step: a crash of hiveswitch (or a hung GPU that takes
+        the rig down) no longer loses what it measured. Marked interrupted at the next start."""
+        t = self.tune
+        try:
+            res = self.tune_record(now, t)
+            res.pop("phase", None)
+            res["last"] = list(t["steps"][-1]["values"]) if t["steps"] else list(t["tuner"].cur)
+            res.pop("final", None)
+            res["summary"] = t["tuner"].summary(last=res["last"])
+            res["running"] = True
+            if t.get("what") == "auto":
+                self.save_card_hints(t)
+            self.state["tune"] = res
+            save_json(self.state_path, self.state)
+        except Exception as e:  # never stop a tuning for its report
+            log.warning("OC tune: cannot save the running tuning (%s)", e)
 
     def end_tune(self, reason, error):
         t, self.tune = self.tune, None
