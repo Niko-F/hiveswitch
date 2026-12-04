@@ -1602,6 +1602,11 @@ class AutoTune(unittest.TestCase):
         self.assertEqual(sim.tune(tu), "done")
         self.assertEqual(tu.profile["kind"], "memory")
         self.assertEqual([n for n, _ in tu.stages], ["probe", "raise mem", "lower core", "validate"])
+        tu2 = hs.AutoTuner(self.STOCK, 2, "perf")
+        for _ in range(3):  # the 3 probe rounds
+            hsr, w, mhz, bad, capped = sim.run(tu2.oc())
+            tu2.result(hsr, bad, None, w=w, mhz=mhz, extra={"pcap": capped, "memutil": [50] * 2})
+        self.assertEqual((tu2.stage_name, tu2.phase), ("raise mem", "climb"))  # its base came from the probe
         final = hs.normalize_oc(tu.final_oc())
         self.assertGreater(int(final["mem_offset"]), 500)          # memory raised
         self.assertLessEqual(9500 + int(final["mem_offset"]), sim.mem_max)

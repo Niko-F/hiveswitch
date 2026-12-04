@@ -2179,7 +2179,7 @@ class AutoTuner(object):
         self.goal, self.n, self.keep, self.pl_min = goal, gpus, list(keep), pl_min
         self.eco_score = eco_score or (lambda h, w: h / w)
         self.stage, self.stage_name = OcProbe(base, gpus, keep), "probe"
-        self.plan, self.profile, self.error = None, None, None
+        self.plan, self.profile, self.error, self.seed = None, None, None, None
         self.stages, self.history = [], []
 
     def __getattr__(self, name):  # field, phase, cur, start, good, oc()... of the stage running
@@ -2201,6 +2201,9 @@ class AutoTuner(object):
         if self.stage_name == "probe":
             self.profile = self.stage.profile
             self.plan = self.make_plan()
+            pr = self.stage  # the probe measured the starting OC: the next stage needs no base round
+            if "base" in pr.hs:
+                self.seed = (pr.hs["base"], pr.w.get("base"), pr.mhz.get("base"))
         elif isinstance(self.stage, OcTuner) and self.stage.good != self.stage.start:
             self.history.append((self.stage.field, self.stage.step, self.stage.direction))
         return self.next_stage(self.stage.final_oc())
@@ -2223,16 +2226,23 @@ class AutoTuner(object):
         while self.plan:
             name = self.plan.pop(0)
             stage = self.make_stage(name, base)
-            if stage:
-                self.stage, self.stage_name = stage, name
-                return "next"
+            if not stage:
+                continue
+            seed, self.seed = self.seed, None
+            if seed and stage.phase == "base":
+                hs, w, mhz = seed
+                if stage.result(list(hs), (), None, w=list(w or []) or None, mhz=list(mhz or []) or None) != "next":
+                    self.stages.append((name, stage.summary()))  # nothing to climb
+                    continue
+            self.stage, self.stage_name = stage, name
+            return "next"
         self.stage, self.stage_name = OcValidate(base, self.n, self.history, self.keep), "validate"
         return "next"
 
     def make_stage(self, name, base):
         eff = lambda h, w: h / w
-        if name == "raise core":
-            return OcTuner(base, self.n, "core", keep=self.keep, validate=False)
+        if name == "raise core":  # rig2, heavyhash: +1.1 % per 15 MHz, still rising after 10 steps (1350 -> 1500)
+            return OcTuner(base, self.n, "core", step=30, keep=self.keep, validate=False, max_steps=20)
         if name == "raise mem":  # memory offsets go far (+2000 and more on GDDR6X): 200 MHz steps
             tu = OcTuner(base, self.n, "mem", keep=self.keep, validate=False, max_steps=15)
             if tu.field == "mem_offset":
@@ -2335,8 +2345,9 @@ def tune_report(r):
         when += " -> %s" % hm(r.get("t"))
     out.append("OC tuning %s (%s), %s, %s min" % (r.get("coin"), r.get("algo", "?"), when, r.get("minutes", "?")))
     if r.get("field"):
-        out.append("Settings: pl %s W (fixed), %s step %s MHz, %s min per step + 1 min to settle, validation %s min"
-                   % (r.get("pl"), r["field"], r.get("step"), r.get("step_minutes"), r.get("validate_minutes")))
+        out.append("Settings: pl %s W (fixed), %s%s min per step + 1 min to settle, validation %s min"
+                   % (r.get("pl"), "" if r.get("what") == "auto" else "%s step %s MHz, " % (r["field"], r.get("step")),
+                      r.get("step_minutes"), r.get("validate_minutes")))
     if r.get("what") == "auto":
         p = r.get("profile") or {}
         pct = lambda g: "%+.1f %%" % (g * 100) if isinstance(g, (int, float)) else "?"
@@ -3686,9 +3697,10 @@ class Daemon(object):
             raise HiveSwitchError("tune: already running (stop it with /tune?stop=1)")
         self.tune_request = {"key": key, "pl": pl, "what": what, "step": step, "minutes": minutes,
                              "validate": validate, "keep": kept, "goal": goal}
-        return ("OC tuning of %s (%s, %s%s) queued: pl %s W, step %s MHz, %d min per step, %d min validation%s"
+        return ("OC tuning of %s (%s, %s%s) queued: %s, %s%d min per step, %d min validation%s"
                 % (key, self.coins[key]["algo"], what, " " + goal if what == "auto" else "",
-                   pl or "of the OC (or the GPU default)", step or "default", minutes, validate,
+                   "pl %d W" % pl if pl else "pl of the OC, else the GPUs' default one",
+                   "" if what == "auto" else "step %s MHz, " % (step or "default"), minutes, validate,
                    ", GPU %s kept" % ",".join(map(str, kept)) if kept else ""))
 
     def stop_tune(self):
@@ -3768,9 +3780,10 @@ class Daemon(object):
                      "what": req["what"], "goal": req.get("goal") if req["what"] == "auto" else None,
                      "measure_sec": req.get("minutes", self.TUNE_MEASURE_SEC // 60) * 60,
                      "validate_sec": req.get("validate", self.TUNE_VALIDATE_SEC // 60) * 60}
-        log.info("OC tune %s (%s): %s from %s, step %d, pl %s W fixed; about %d min per step, then a "
+        log.info("OC tune %s (%s): %s, pl %s W fixed; about %d min per step, then a "
                  "%d min validation. Stop it with: curl -s 127.0.0.1:%d/tune?stop=1", key, job.get("algo"),
-                 tuner.field, " ".join(map(str, tuner.start)), tuner.step, req["pl"],
+                 "automatic" if req["what"] == "auto" else "%s from %s, step %d" % (
+                     tuner.field, " ".join(map(str, tuner.start)), tuner.step), req["pl"],
                  (self.TUNE_SETTLE_SEC + self.tune["measure_sec"]) // 60, self.tune["validate_sec"] // 60,
                  self.api_port)
         if req["what"] == "auto":
@@ -3908,11 +3921,12 @@ class Daemon(object):
         if tu.phase in ("base", "probe") and not why and not any(hs):
             return self.end_tune(None, "the miner gives no hashrate per GPU, cannot tune with it")
         avg = lambda x: sum(x) / len(x) if x else None
+        field = tu.field  # before the result: an automatic tuning may go to its next stage
         action = tu.result(hs, bad, why, w=[median(x) if x else None for x in r["w"]],
                            mhz=[median(x) if x else None for x in r["mhz"]],
                            extra={"pcap": [avg(x) for x in r.get("pcap") or []],
                                   "memutil": [median(x) if x else None for x in r.get("memutil") or []]})
-        log.info("OC tune %s: %s %s -> %s%s; next: %s", t["key"], tu.field, " ".join(map(str, before)),
+        log.info("OC tune %s: %s %s -> %s%s; next: %s", t["key"], field, " ".join(map(str, before)),
                  " ".join(fmt_hashrate(h) if h else "-" for h in hs),
                  " (%s on GPU %s)" % (why, ",".join(map(str, sorted(bad))) or "?") if why else "",
                  action if action in ("done", "abort") else "%s %s" % (tu.phase, " ".join(map(str, tu.cur))))
