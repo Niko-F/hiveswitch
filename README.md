@@ -68,10 +68,10 @@ word that says what it is, followed by `key=value` options:
 
 | Line | What it sets |
 |---|---|
-| `kryptex wallet=krxXXXX coins=PRL,RVN,ERG fee=1` | Kryptex coins, on one account |
+| `kryptex wallet=krxXXXX coins=PRL,RVN,ERG` | Kryptex coins, on one account |
 | `zpool wallet=YOUR_ADDRESS pay=RVN` | every [zpool](#zpool-many-algos-one-payout-address) algo, paid in one currency |
 | `pool coin=FIRO algo=firopow url=... wallet=... fee=0.9` | a coin on any other pool |
-| `coin QUANTUS miner=forge fee=3` | options for one coin of the lines above |
+| `coin QUANTUS miner=forge` | options for one coin of the lines above |
 | `option unit=eur notify_daily=08:00 ...` | general options |
 | `oc kawpow core=100 mem=2000 pl=280` | OC for an algo (or several: `oc etchash,ethash ...`) |
 
@@ -80,12 +80,12 @@ the ones of your cards):
 
 ```
 # pools and coins
-kryptex wallet=krxXXXX fee=1 coins=PRL, RVN, XEL, ERG, QUANTUS
+kryptex wallet=krxXXXX coins=PRL, RVN, XEL, ERG, QUANTUS
 pool coin=FIRO algo=firopow url=stratum+tcp://pool.woolypooly.com:3104 wallet=YOUR_FIRO_WALLET.%WORKER_NAME% fee=0.9
 #zpool wallet=RYOUR_RVN_ADDRESS pay=RVN
 
 # exceptions for one coin
-coin QUANTUS miner=forge fee=3
+coin QUANTUS miner=forge
 
 # options: profits in euros per month, electricity at 0.20 €/kWh deducted,
 # switch only for a 5 % lead held 30 min, the ranking as a HiveOS message every day at 8:00
@@ -109,8 +109,9 @@ warning in the log and a HiveOS message.
 
 - **`kryptex wallet= coins= [fee=]`** — the Kryptex coins hiveswitch knows: `PRL` and `QUANTUS`
   (KRig over TLS), `RVN`, `ETC`, `XEL`, `NEXA`, `ALPH`, `QUAI`, `ERG`, `CFX`, `ETHW`. Their algo,
-  pool, backup pools (global and US hosts) and miner are set for you. `fee=` (pool fee %) applies
-  to every coin of the line; another account is another `kryptex` line. A bare account
+  pool, backup pools (global and US hosts), miner and pool fee are set for you. The fee is
+  Kryptex's for the default payout mode (PPS+ or PROP): 3 % for PRL, QUANTUS and NEXA, 2 % for
+  ALPH, 1 % for the others. `fee=` replaces it for every coin of the line, `coin X fee=` for one; another account is another `kryptex` line. A bare account
   (`krxXXXX`) gets `/<rig name>` added, so the pool shows each rig.
 - **`QUAI`** is paid by Kryptex only to your own QUAI wallet (no auto-convert, a `krx...`
   account gets "Invalid login"): `kryptex wallet=YOUR_QUAI_ADDRESS coins=QUAI`. With a Kryptex

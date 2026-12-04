@@ -716,6 +716,10 @@ KRYPTEX_COINS = {
     "PRL": ("pearlhash", 8048, "prl-eu", "krig"),
 }
 KRYPTEX_SSL_PORTS = {8048, 8049}  # shortcuts on a TLS port: stratum+ssl://
+# Kryptex pool fee (%) of the default payout mode (PPS+ or PROP, not SOLO), read from rig2 on
+# pool.kryptex.com/<coin> (quai-kawpow, qtc) 2026-12-04; same fee with auto-convert or your own wallet.
+KRYPTEX_FEES = {"RVN": 1.0, "ETC": 1.0, "XEL": 1.0, "NEXA": 3.0, "ALPH": 2.0, "QUAI": 1.0, "ERG": 1.0,
+                "CFX": 1.0, "ETHW": 1.0, "QUANTUS": 3.0, "PRL": 3.0}
 # Kryptex coins paid only to your own wallet (no auto-convert, so no Kryptex account login).
 # pool.kryptex.com/quai-kawpow, read from rig2 2026-12-03: "Wallet format: wallet/worker" only,
 # "Auto-convert: Coming soon / No"; a krx account gets "Invalid login".
@@ -811,7 +815,8 @@ def kryptex_coin(ticker):
     """A Kryptex shortcut's coin definition (algo, url and its miner, not forced)."""
     algo, port, host, miner = KRYPTEX_COINS[ticker]
     c = {"algo": algo, "url": "stratum+%s://%s.kryptex.network:%d" % ("ssl" if port in KRYPTEX_SSL_PORTS else "tcp",
-                                                                      host or ticker.lower(), port)}
+                                                                      host or ticker.lower(), port),
+         "pool_fee_pct": KRYPTEX_FEES.get(ticker, 0.0)}
     if miner and not (miner == "rigel" and not has_nvidia()):
         c["miner"], c["miner_auto"] = miner, "kryptex"
     return c
@@ -901,7 +906,7 @@ def parse_simple_config(text):
 
         if head == "kryptex":
             if pos or not kv.get("wallet") or not kv.get("coins"):
-                fail("write 'kryptex wallet=krxXXXX coins=PRL,RVN,ERG [fee=1]'")
+                fail("write 'kryptex wallet=krxXXXX coins=PRL,RVN,ERG [fee=N to replace Kryptex's own fees]'")
             bad = [k for k in kv if k not in POOL_KEYS["kryptex"]]
             if bad:
                 fail("unknown kryptex option %r (known: wallet, coins, fee; per coin: a 'coin' line)" % bad[0])
@@ -1116,6 +1121,7 @@ def build_coins(cfg, worker):
                 c["miner"], c["miner_auto"] = miner, "kryptex"  # the shortcut's miner, not forced
             c["url"] = "stratum+%s://%s.kryptex.network:%d" % ("ssl" if port in KRYPTEX_SSL_PORTS else "tcp",
                                                                host or key.lower(), port)
+            c.setdefault("pool_fee_pct", KRYPTEX_FEES.get(key, 0.0))
         if key != fs_key and fs_key != "COIN" and not c.get("url") and not c.get("algo"):
             # a ticker alone that is neither the flight sheet coin nor a Kryptex shortcut: it would
             # take the flight sheet's pool and mine that coin under another name

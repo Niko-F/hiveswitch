@@ -997,6 +997,14 @@ oc pearlhash core=180 core_lock=1860,1875,1875,1875 mem_lock=810 pl=280
         self.assertEqual(coins["RVN"]["pool_fee_pct"], 1.0)
         self.assertEqual(sorted(coins), ["RVN"])  # the flight sheet coin is not added
 
+    def test_kryptex_fees_from_table(self):
+        coins = self.coins("kryptex wallet=krxABC coins=PRL,RVN,ALPH; coin RVN fee=0.5")
+        self.assertEqual(coins["PRL"]["pool_fee_pct"], 3.0)
+        self.assertEqual(coins["ALPH"]["pool_fee_pct"], 2.0)
+        self.assertEqual(coins["RVN"]["pool_fee_pct"], 0.5)  # a coin line wins
+        self.assertEqual(self.coins("kryptex wallet=krxABC coins=PRL fee=1")["PRL"]["pool_fee_pct"], 1.0)
+        self.assertEqual(set(hs.KRYPTEX_FEES), set(hs.KRYPTEX_COINS))
+
     def test_flight_sheet_with_several_pools(self):
         # HiveOS: one URL per line in CUSTOM_URL (rig2, a 2-pool flight sheet)
         fs = dict(self.FS, url="stratum+ssl://fr.pearl.herominers.com:1200\nstratum+ssl://de.pearl.herominers.com:1200")
