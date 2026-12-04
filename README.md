@@ -154,6 +154,7 @@ On one or several `option` lines:
 | `threshold=5` `confirm=30` `hold=60` | switch only if the best coin leads by `threshold` % for `confirm` minutes, and never before `hold` minutes on a coin |
 | `force=RVN` | always mine this coin (to test it) |
 | `ban=ZP-FIROPOW,XEL` | never mine nor benchmark these coins (names as in `--bench-status`, which still lists them as banned; zpool algos are `ZP-ALGO`) |
+| `autotune=eco` | tune the OC by itself, see [Automatic OC tuning](#automatic-oc-tuning): `off` (default), `perf` or `eco` |
 | `autobench=new` | automatic benchmarks: `off`, `new` (default), `on`, `full`, see [Benchmarks](#benchmarks) |
 | `notify_daily=08:00` `notify_close=5` | HiveOS messages, see [HiveOS messages](#hiveos-messages) |
 | `notify_top=off` `notify_switch=off` `notify_new=off` `notify_bench=off` `notify=off` | turn messages off (`notify=off`: all four) |
@@ -240,14 +241,42 @@ default power limit).
 
 ### Automatic OC tuning
 
-hiveswitch can look for the highest stable clock of each GPU for one coin's algo, while
-mining that coin on your pool. In Hive shell:
+**Nothing to set: `option autotune=perf` or `option autotune=eco`.** Once a coin has been
+mined 30 minutes with no OC for its algo (no `oc` line, no OC in the flight sheet), hiveswitch
+tunes it by itself, once per algo, on your pool. The result is used from then on for that algo
+and shows as `tuned` in the OC column of `--bench-status`.
+
+- `perf`: the most hashrate. The clocks that help the algo are raised; the core is lowered when
+  the algo does not need it (same hashrate, fewer watts).
+- `eco`, for those who pay their electricity: the most profit after electricity (with
+  `option power_cost`), else the most hashrate per watt. Only the memory clock is raised, the
+  core and the power limit are lowered while it pays, losing at most 10 % of hashrate.
+
+The same by hand, for one coin: `hs --tune PRL --what auto` (`--goal eco` for the eco tuning).
+`--pl` is optional there: the OC's own power limit, else the GPUs' default one. It runs:
+
+1. a **probe** of 3 steps: the starting OC, the core 60 MHz higher, the memory faster
+   (unlocked, or +500 MHz offset). It tells what the algo needs: the core clock, the memory
+   clock, both, or neither (power bound). A clock matters when it gives 1 % or more.
+2. **raise** the clocks that matter (the one that helps most first), like the manual tuning below,
+   memory offsets by 200 MHz;
+3. **lower the core** (locked, 30 MHz per step, from the clock it ran at) when the algo does not
+   need it, as long as the hashrate stays (0.5 % in `perf`);
+4. `eco` only: **lower the power limit** by 10 W per step, from the measured draw;
+5. one long **validation** run of the result; a GPU failing there goes one step back.
+
+An `oc` line in Extra config always wins over a tuned OC: the end message then gives the line to
+put in place of yours. A GPU or driver change forgets the tuned OCs. `--tune-status` shows the
+profile found (`the algo needs the memory clock (core +0.2 %, memory +6.1 %)`) and each stage.
+
+**Manual tuning.** hiveswitch can look for the highest stable clock of each GPU for one coin's
+algo, while mining that coin on your pool. In Hive shell:
 
 ```
 python3 /hive/miners/custom/hiveswitch/hiveswitch.py --tune PRL --pl 280
 ```
 
-- `--pl` (W) is required: the power limit used during the whole tuning, never raised.
+- `--pl` (W) is required (except with `--what auto`): the power limit used during the whole tuning, never raised.
 - It starts from the OC the coin uses now (its `oc` line, or the flight sheet OC) and raises
   the core clock of every GPU by 15 MHz per step (the locked clock if there is one, else the
   offset). `--what mem` tunes the memory clock instead (25 MHz on a lock, 100 on an offset).
@@ -452,12 +481,14 @@ All from the rig's shell (Hive Shell or SSH), while hiveswitch runs. `hs` below 
 |---|---|
 | `hs --bench RVN` | benchmark one coin now (about 5 min, on your pool) |
 | `hs --bench` | benchmark every coin, one after the other |
-| `hs --bench-status` | every coin by profit, highest first: algo, OC used (`coin` or `algo` line, `flight sheet`, `none`), hashrate, profit, last benchmark, next benchmark (and why) |
+| `hs --bench-status` | every coin by profit, highest first: algo, OC used (`coin` or `algo` line, `flight sheet`, `tuned`, `none`), hashrate, profit, last benchmark, next benchmark (and why) |
 
 **OC tuning** (see [Automatic OC tuning](#automatic-oc-tuning))
 
 | Command | Does |
 |---|---|
+| `hs --tune PRL --what auto` | find what PRL's algo needs and tune it (power limit: the OC's, else the GPUs' default); the result is used at once if no `oc` line covers the algo |
+| `... --goal eco` | with `--what auto`: profit after electricity (or hashrate per watt) rather than hashrate |
 | `hs --tune PRL --pl 280` | tune the core clock of each GPU for PRL's algo, power limit 280 W (required) |
 | `... --what mem` | tune the memory clock instead of the core |
 | `... --keep 0` | leave GPU 0 at its starting clock while the others are tuned |

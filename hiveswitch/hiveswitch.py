@@ -829,6 +829,7 @@ OPTION_KEYS = {
     "threshold": ("switch", "threshold_pct"), "confirm": ("switch", "confirm_minutes"),
     "hold": ("switch", "min_hold_minutes"), "force": ("switch", "force_coin"),
     "autobench": ("switch", "benchmark"), "power_cost": ("switch", "power_cost"), "ban": ("switch", "ban"),
+    "autotune": ("switch", "autotune"),
     "auto_update": ("auto_update", None), "verthash_dat": ("verthash_dat", None),
     "notify": ("notify", "*"), "notify_top": ("notify", "top"), "notify_switch": ("notify", "switch"),
     "notify_new": ("notify", "new_coin"), "notify_bench": ("notify", "bench"),
@@ -963,6 +964,8 @@ def parse_simple_config(text):
                     out.setdefault("display", {})[name] = v
                     Units(**out["display"])  # validates the value
                 elif section == "switch":
+                    if name == "autotune" and v.lower() not in ("off", "perf", "eco"):
+                        fail("autotune=%r: off, perf or eco" % v)
                     out["switch"][name] = autobench_mode(v) if name == "benchmark" else v
                 elif name == "*":  # notify=off / on: the optional messages
                     if v.lower() not in ("on", "off"):
@@ -1823,14 +1826,20 @@ class OcTuner(object):
     Then the final values run a long validation; a GPU failing there goes one step down.
     result() returns "next" (apply oc() and measure again), "done" or "abort"."""
 
-    MIN_GAIN = 0.002       # hashrate gain needed to keep a step (0.2 %)
+    MIN_GAIN = 0.002       # score gain needed to keep a step (0.2 %)
     MAX_FAILS = 8          # failures in total before giving up
     MAX_VALIDATIONS = 3
 
-    def __init__(self, base, gpus, what="core", max_steps=10, step=None, keep=()):
+    def __init__(self, base, gpus, what="core", max_steps=10, step=None, keep=(), field=None, direction=1,
+                 score=None, max_loss=None, validate=True, min_value=None):
+        """Tuning v2 (AutoTuner) also uses it to go down: direction=-1 on field "core_lock" or "pl",
+        keeping a step while score(hashrate, watts) rises and the hashrate stays within max_loss
+        (a fraction) of the starting one; validate=False ends without the long validation run."""
         norm = normalize_oc(base)
         locked = lambda f: any(int(x) > 0 for x in norm[f].split())
-        if what == "core":
+        if field:
+            self.field, self.step = field, {"pl": 10, "core_lock": 15, "mem_lock": 25}.get(field, 15)
+        elif what == "core":
             self.field, self.step = ("core_lock", 15) if locked("core_lock") else ("core_offset", 15)
         elif what == "mem":
             self.field, self.step = ("mem_lock", 25) if locked("mem_lock") else ("mem_offset", 100)
@@ -1838,6 +1847,9 @@ class OcTuner(object):
             raise HiveSwitchError("tune: what=%r, expected core or mem" % what)
         if step:
             self.step = int(step)
+        self.direction, self.score_fn, self.max_loss = direction, score, max_loss
+        self.do_validate, self.min_value = validate, min_value
+        self.best_score = [None] * gpus
         self.base, self.n, self.max_steps = norm, gpus, max_steps
         v = norm[self.field].split()
         self.start = [int(v[min(i, len(v) - 1)]) for i in range(gpus)]
@@ -1866,6 +1878,23 @@ class OcTuner(object):
         d[self.field] = " ".join(str(x) for x in self.good)
         return d
 
+    def start_from_readings(self, w, mhz):
+        """Going down: start where the GPU really runs. A power limit above the draw, or no core
+        lock, changes nothing: the first step down starts from the draw (5 W up) or from the core
+        clock measured (15 MHz bins), not from a value with no effect."""
+        for i in range(self.n):
+            if i in self.keep:
+                continue
+            if self.field == "pl" and w and w[i]:
+                drawn = int(-(-w[i] // 5) * 5)
+                if drawn < self.good[i]:
+                    self.start[i] = self.good[i] = max(self.min_value or 0, drawn)
+            elif self.field == "core_lock" and self.good[i] <= 0:
+                if mhz and mhz[i]:
+                    self.start[i] = self.good[i] = int(mhz[i]) // 15 * 15
+                else:
+                    self.state[i], self.why[i] = "max", "core clock unknown"
+
     def _up(self):
         for i in range(self.n):
             self.cur[i] = self.good[i]
@@ -1874,18 +1903,30 @@ class OcTuner(object):
             if self.steps[i] >= self.max_steps:
                 self.state[i], self.why[i] = "max", "%d steps" % self.max_steps
                 continue
-            self.cur[i] = self.good[i] + self.step
+            nxt = self.good[i] + self.step * self.direction
+            if self.min_value is not None and nxt < self.min_value:
+                self.state[i], self.why[i] = "max", "floor %d" % self.min_value
+                continue
+            self.cur[i] = nxt
             self.steps[i] += 1
         if "climb" not in self.state:
             self.phase = "validate"
 
     def _fail(self, i, why):
         self.fails[i] += 1
-        self.good[i] -= self.step
+        self.good[i] -= self.step * self.direction
         self.state[i], self.why[i] = "failed", why
 
-    def result(self, hs, bad=(), unattributed=None):
+    def score(self, h, w):
+        """The value a step must raise: the hashrate, or score(hashrate, watts) when given (and
+        the GPU's watts are known)."""
+        if self.score_fn and w:
+            return self.score_fn(h, w)
+        return h
+
+    def result(self, hs, bad=(), unattributed=None, w=None, mhz=None, **_):
         bad = set(bad)
+        w = list(w or [None] * self.n)
         if unattributed and not bad:
             if not self.retried:  # once: could be the pool or a fluke
                 self.retried = True
@@ -1904,9 +1945,12 @@ class OcTuner(object):
                 self.error = "the starting OC is not stable (%s)" % why
                 return "abort"
             self.best, self.first = list(hs), list(hs)
+            self.best_score = [self.score(hs[i], w[i]) for i in range(self.n)]
+            if self.direction < 0:
+                self.start_from_readings(w, mhz)
             self.phase = "climb"
             self._up()
-            return "next"
+            return "done" if self.phase == "validate" and not self.do_validate else "next"
         if self.phase == "climb":
             for i in range(self.n):
                 if i in bad:
@@ -1917,14 +1961,20 @@ class OcTuner(object):
                     self.steps[i] -= 1  # same step again next round
                 elif not hs[i]:
                     self._fail(i, "no hashrate at %d" % self.cur[i])
-                elif hs[i] < self.best[i] * (1 + self.MIN_GAIN):
+                elif self.max_loss is not None and hs[i] < self.first[i] * (1 - self.max_loss):
+                    self.state[i], self.why[i] = "flat", "hashrate -%.1f %% at %d" % (
+                        (1 - hs[i] / self.first[i]) * 100, self.cur[i])
+                elif self.score(hs[i], w[i]) < self.best_score[i] + abs(self.best_score[i]) * self.MIN_GAIN:
                     self.state[i], self.why[i] = "flat", "no gain at %d" % self.cur[i]
                 else:
                     self.good[i], self.best[i] = self.cur[i], hs[i]
+                    self.best_score[i] = self.score(hs[i], w[i])
             if sum(self.fails) >= self.MAX_FAILS:
                 self.error = "%d failures" % sum(self.fails)
                 return "abort"
             self._up()
+            if self.phase == "validate" and not self.do_validate:
+                return "done"
             return "next"
         # validate
         if bad or any(not h for h in hs):
@@ -1954,6 +2004,295 @@ class OcTuner(object):
                 val = "%d -> %d%s" % (self.start[i], self.good[i], gain)
             out.append("GPU%d %s %s, %s" % (i, self.field, val, self.why[i] or self.state[i]))
         return out
+
+
+def per_gpu_values(oc, field, n):
+    """One int per GPU from an OC field ("1860 1875" or "1875" for all)."""
+    v = normalize_oc(oc)[field].split()
+    return [int(v[min(i, len(v) - 1)]) for i in range(n)]
+
+
+class OcProbe(object):
+    """Tuning v2, first stage: what limits the algo on these GPUs. Rounds: the starting OC, the
+    core 60 MHz higher, the memory faster (unlocked if locked, else +500 MHz offset). Profile:
+    "core" or "memory" (the hashrate follows that clock), "both", "power" (neither helps and the
+    driver caps the power) or "flat". Same interface as OcTuner (oc, result, summary...)."""
+
+    SIG = 0.01  # a clock matters when raising it gives 1 % or more
+
+    def __init__(self, base, gpus, keep=()):
+        self.base, self.n, self.keep = normalize_oc(base), gpus, {i for i in keep if 0 <= i < gpus}
+        self.field, self.step, self.phase = "probe", 0, "probe"
+        core_locks = per_gpu_values(self.base, "core_lock", gpus)
+        mem_locks = per_gpu_values(self.base, "mem_lock", gpus)
+        mine = lambda new, old: [old[i] if i in self.keep else new[i] for i in range(gpus)]
+        if all(v > 0 for v in core_locks):
+            core = ("core", "core +60 MHz", {"core_lock": mine([v + 60 for v in core_locks], core_locks)})
+        else:
+            offs = per_gpu_values(self.base, "core_offset", gpus)
+            core = ("core", "core +60 MHz", {"core_offset": mine([v + 60 for v in offs], offs)})
+        if any(v > 0 for v in mem_locks):
+            mem = ("memory", "memory unlocked", {"mem_lock": mine([0] * gpus, mem_locks)})
+        else:
+            offs = per_gpu_values(self.base, "mem_offset", gpus)
+            mem = ("memory", "memory +500 MHz", {"mem_offset": mine([v + 500 for v in offs], offs)})
+        self.rounds = [("base", "starting OC", {}), core, mem]
+        self.i, self.retried = 0, False
+        self.hs, self.w, self.mhz, self.extra, self.failed = {}, {}, {}, {}, {}
+        self.start, self.good = ["-"] * gpus, ["-"] * gpus
+        self.cur = ["base"] * gpus
+        self.first, self.best = [None] * gpus, [None] * gpus
+        self.state, self.why = ["probe"] * gpus, [""] * gpus
+        self.profile, self.error = None, None
+
+    def oc(self):
+        d = dict(self.base)
+        for f, v in self.rounds[self.i][2].items():
+            d[f] = " ".join(str(x) for x in v)
+        return d
+
+    def final_oc(self):
+        return dict(self.base)
+
+    def result(self, hs, bad=(), unattributed=None, w=None, mhz=None, extra=None, **_):
+        key = self.rounds[self.i][0]
+        if bad or unattributed or not all(hs[i] for i in range(self.n) if i not in self.keep):
+            if self.i == 0:
+                if unattributed and not self.retried:
+                    self.retried = True
+                    return "next"
+                self.error = "the starting OC is not stable (%s)" % (unattributed or "GPU error")
+                return "abort"
+            self.failed[key] = unattributed or "GPU error"  # no headroom on that clock
+        else:
+            self.hs[key], self.w[key] = list(hs), list(w or [])
+            self.mhz[key], self.extra[key] = list(mhz or []), dict(extra or {})
+            if self.i == 0:
+                self.first, self.best = list(hs), list(hs)
+        self.retried = False
+        self.i += 1
+        if self.i < len(self.rounds):
+            self.cur = [self.rounds[self.i][0]] * self.n
+            return "next"
+        self.profile = self.make_profile()
+        self.state = [self.profile["kind"]] * self.n
+        self.phase = "done"
+        return "done"
+
+    def gain(self, key):
+        """Hashrate change of a round against the start (fraction), on the GPUs not kept; None if
+        the round failed."""
+        if key not in self.hs:
+            return None
+        idx = [i for i in range(self.n) if i not in self.keep and self.hs[key][i] and self.hs["base"][i]]
+        base = sum(self.hs["base"][i] for i in idx)
+        return sum(self.hs[key][i] for i in idx) / base - 1 if base else None
+
+    def make_profile(self):
+        core, mem = self.gain("core"), self.gain("memory")
+        ex = self.extra.get("base") or {}
+        pcap = ex.get("pcap") or []
+        capped = bool(pcap) and median([x for x in pcap if x is not None] or [0]) >= 0.3
+        c, m = (core or 0) >= self.SIG, (mem or 0) >= self.SIG
+        kind = "both" if c and m else "core" if c else "memory" if m else "power" if capped else "flat"
+        return {"kind": kind, "core": core, "memory": mem, "power_capped": capped,
+                "mem_util": ex.get("memutil"), "failed": dict(self.failed)}
+
+    def summary(self, last=None):
+        p = self.profile or {}
+        pct = lambda g, key: ("%+.1f %%" % (g * 100)) if g is not None else "failed (%s)" % self.failed.get(key, "?")
+        out = ["%s: %s" % (label, pct(self.gain(key), key)) for key, label, _ in self.rounds[1:]]
+        if p:
+            out.append("profile: %s%s" % (p["kind"], ", power capped by the driver" if p["power_capped"] else ""))
+        return out
+
+
+class OcValidate(object):
+    """Tuning v2, last stage: one long run of the final OC. A GPU failing there goes one step back
+    on the last field the tuning changed on it; still failing after 3 runs: abort."""
+
+    MAX_VALIDATIONS = 3
+
+    def __init__(self, base, gpus, history, keep=()):
+        self.base, self.n, self.history = normalize_oc(base), gpus, list(history)
+        self.keep = {i for i in keep if 0 <= i < gpus}
+        self.field, self.step = (history[-1][0], history[-1][1]) if history else ("pl", 0)
+        self.phase, self.validations, self.retried, self.error = "validate", 0, False, None
+        self.start = per_gpu_values(self.base, self.field, gpus)
+        self.good, self.cur = list(self.start), list(self.start)
+        self.first, self.best = [None] * gpus, [None] * gpus
+        self.state, self.why = ["validate"] * gpus, [""] * gpus
+
+    def oc(self):
+        return dict(self.base)
+
+    def final_oc(self):
+        return dict(self.base)
+
+    def result(self, hs, bad=(), unattributed=None, **_):
+        bad = set(bad) - self.keep
+        if not bad and not unattributed and all(hs[i] for i in range(self.n) if i not in self.keep):
+            self.first, self.best, self.phase = list(hs), list(hs), "done"
+            return "done"
+        if unattributed and not bad:
+            if not self.retried:
+                self.retried = True
+                return "next"
+            bad = set(range(self.n)) - self.keep
+        bad |= {i for i in range(self.n) if i not in self.keep and not hs[i] and not unattributed}
+        self.retried = False
+        self.validations += 1
+        if not self.history or self.validations >= self.MAX_VALIDATIONS:
+            self.error = "still unstable after %d validations" % self.validations
+            return "abort"
+        for field, step, direction in reversed(self.history):  # the last change made, one step back
+            vals = per_gpu_values(self.base, field, self.n)
+            for i in bad:
+                vals[i] -= step * direction
+                self.why[i] = "%s one step back after a failure in validation" % field
+            self.base[field] = " ".join(map(str, vals))
+            break
+        self.good = self.cur = per_gpu_values(self.base, self.field, self.n)
+        return "next"
+
+    def summary(self, last=None):
+        return ["GPU%d validation: %s" % (i, self.why[i] or self.phase) for i in range(self.n)]
+
+
+class AutoTuner(object):
+    """Tuning v2 ("--tune COIN --what auto"): no setting to give. Stages:
+      1. probe (OcProbe): which clock the algo needs;
+      2. raise what helps: the core and/or the memory (OcTuner), the clock that helps most first;
+         goal "eco" raises only the memory (cheap in watts);
+      3. lower the core when the algo does not need it (core_lock down, from the clock measured
+         in the probe), keeping the hashrate: fewer watts for the same work;
+      4. goal "eco": lower the power limit while the score (profit after electricity, or hashrate
+         per watt) rises and the hashrate stays within 10 %;
+      5. one long validation run (OcValidate).
+    Same interface as OcTuner; the stage running answers what is not defined here."""
+
+    SIG = OcProbe.SIG
+
+    def __init__(self, base, gpus, goal="perf", keep=(), eco_score=None, pl_min=100):
+        if goal not in ("perf", "eco"):
+            raise HiveSwitchError("tune: goal=%r, expected perf or eco" % goal)
+        self.goal, self.n, self.keep, self.pl_min = goal, gpus, list(keep), pl_min
+        self.eco_score = eco_score or (lambda h, w: h / w)
+        self.stage, self.stage_name = OcProbe(base, gpus, keep), "probe"
+        self.plan, self.profile, self.error = None, None, None
+        self.stages, self.history = [], []
+
+    def __getattr__(self, name):  # field, phase, cur, start, good, oc()... of the stage running
+        if name in ("stage", "__setstate__"):
+            raise AttributeError(name)
+        return getattr(self.stage, name)
+
+    def result(self, hs, bad=(), unattributed=None, **kw):
+        action = self.stage.result(hs, bad, unattributed, **kw)
+        if action == "next":
+            return action
+        if action == "abort":
+            self.error = "%s: %s" % (self.stage_name, self.stage.error)
+            return "abort"
+        if self.stage_name == "validate":
+            self.stages.append((self.stage_name, self.stage.summary()))
+            return "done"
+        self.stages.append((self.stage_name, self.stage.summary()))
+        if self.stage_name == "probe":
+            self.profile = self.stage.profile
+            self.plan = self.make_plan()
+        elif isinstance(self.stage, OcTuner) and self.stage.good != self.stage.start:
+            self.history.append((self.stage.field, self.stage.step, self.stage.direction))
+        return self.next_stage(self.stage.final_oc())
+
+    def make_plan(self):
+        p = self.profile
+        gain = {"core": p["core"] or 0, "mem": p["memory"] or 0}
+        failed = {"core" if k == "core" else "mem" for k in p["failed"]}
+        raise_ = [d for d in sorted(gain, key=lambda d: -gain[d]) if gain[d] >= self.SIG and d not in failed]
+        if self.goal == "eco":
+            raise_ = [d for d in raise_ if d == "mem"]
+        plan = ["raise %s" % d for d in raise_]
+        if gain["core"] < self.SIG and "core" not in failed:
+            plan.append("lower core")
+        if self.goal == "eco":
+            plan.append("lower pl")
+        return plan
+
+    def next_stage(self, base):
+        while self.plan:
+            name = self.plan.pop(0)
+            stage = self.make_stage(name, base)
+            if stage:
+                self.stage, self.stage_name = stage, name
+                return "next"
+        self.stage, self.stage_name = OcValidate(base, self.n, self.history, self.keep), "validate"
+        return "next"
+
+    def make_stage(self, name, base):
+        eff = lambda h, w: h / w
+        if name == "raise core":
+            return OcTuner(base, self.n, "core", keep=self.keep, validate=False)
+        if name == "raise mem":  # memory offsets go far (+2000 and more on GDDR6X): 200 MHz steps
+            tu = OcTuner(base, self.n, "mem", keep=self.keep, validate=False, max_steps=15)
+            if tu.field == "mem_offset":
+                tu.step = 200
+            return tu
+        if name == "lower core":  # not locked: first locked at the clock it runs at (OcTuner)
+            loss = 0.005 if self.goal == "perf" else 0.05
+            return OcTuner(base, self.n, field="core_lock", direction=-1, step=30, keep=self.keep,
+                           score=eff if self.goal == "perf" else self.eco_score, max_loss=loss,
+                           validate=False, min_value=900)
+        if name == "lower pl":
+            if not all(v > 0 for v in per_gpu_values(base, "pl", self.n)):
+                return None
+            return OcTuner(base, self.n, field="pl", direction=-1, step=10, keep=self.keep, max_steps=15,
+                           score=self.eco_score, max_loss=0.10, validate=False, min_value=self.pl_min)
+        return None
+
+    def summary(self, last=None):
+        out = []
+        for name, lines in self.stages + ([] if self.stages and self.stages[-1][0] == self.stage_name
+                                           else [(self.stage_name + " (running)", self.stage.summary(last))]):
+            out.append("%s:" % name)
+            out += ["  " + x for x in lines]
+        return out
+
+
+def gpu_extra_readings():
+    """[(power capped: bool, memory use %, memory clock MHz)] by GPU index from nvidia-smi, for the
+    OC tuning's probe, [] if unavailable. Fields checked on rig2 (driver 580): the
+    clocks_throttle_reasons.* names are accepted (printed as clocks_event_reasons.*)."""
+    exe = shutil.which("nvidia-smi")
+    if not exe:
+        return []
+    try:
+        out = subprocess.run([exe, "--query-gpu=clocks_throttle_reasons.sw_power_cap,utilization.memory,clocks.mem",
+                              "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=10).stdout
+    except Exception:
+        return []
+    res = []
+    for line in out.splitlines():
+        parts = [x.strip() for x in line.split(",")]
+        try:
+            res.append((parts[0].lower() == "active", int(float(parts[1])), int(float(parts[2]))))
+        except (IndexError, ValueError):
+            res.append(None)
+    return res
+
+
+def gpu_default_pl():
+    """The driver's default power limit (W) of each GPU (nvidia-smi power.default_limit; 320 W on a
+    RTX 3080 of rig2), [] if unavailable."""
+    exe = shutil.which("nvidia-smi")
+    if not exe:
+        return []
+    try:
+        out = subprocess.run([exe, "--query-gpu=power.default_limit", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=10).stdout
+        return [int(float(x)) for x in out.split() if re.match(r"^[0-9.]+$", x)]
+    except Exception:
+        return []
 
 
 def gpu_readings():
@@ -1998,8 +2337,17 @@ def tune_report(r):
     if r.get("field"):
         out.append("Settings: pl %s W (fixed), %s step %s MHz, %s min per step + 1 min to settle, validation %s min"
                    % (r.get("pl"), r["field"], r.get("step"), r.get("step_minutes"), r.get("validate_minutes")))
+    if r.get("what") == "auto":
+        p = r.get("profile") or {}
+        pct = lambda g: "%+.1f %%" % (g * 100) if isinstance(g, (int, float)) else "?"
+        out.append("Automatic tuning (%s)%s" % (r.get("goal") or "perf", ": the algo needs %s (core %s, memory %s%s)" % (
+            {"core": "the core clock", "memory": "the memory clock", "both": "both clocks",
+             "power": "power (neither clock helps)", "flat": "neither clock"}.get(p.get("kind"), p.get("kind")),
+            pct(p.get("core")), pct(p.get("memory")), ", power capped" if p.get("power_capped") else "") if p else ""))
+        for name, lines in r.get("stages") or []:
+            out.append("  %s: %s" % (name, "; ".join(lines)))
     if r.get("running"):
-        out.append("Status: running (%s)" % r.get("phase"))
+        out.append("Status: running (%s%s)" % (r.get("stage") + ", " if r.get("stage") else "", r.get("phase")))
     elif r.get("line"):
         out.append("Status: done")
         out.append("Put in Extra config: %s" % r["line"])
@@ -2156,6 +2504,9 @@ class Daemon(object):
         self.crashes = []
         self.lock = threading.Lock()
         self.auto_update = self.cfg["extra"].get("auto_update", True) is not False
+        self.autotune = str(opts.get("autotune") or "off").lower()
+        if self.autotune not in ("off", "perf", "eco"):
+            raise HiveSwitchError("autotune=%r: off, perf or eco" % self.autotune)
         self.last_update_check = 0
         self.restart_after = False
         self.fee = DevFeeLedger(self.state, period=DEV_FEE_PERIOD_SEC)
@@ -2351,6 +2702,9 @@ class Daemon(object):
         algo = (job.get("algo") or "").lower()
         if algo in self.oc_by_algo:
             return algo, self.oc_by_algo[algo]
+        tuned = (self.state.get("tuned_oc") or {}).get(algo) if isinstance(getattr(self, "state", None), dict) else None
+        if tuned and tuned.get("oc"):
+            return "tuned", tuned["oc"]  # automatic tuning (--what auto / autotune): no oc line for the algo
         fs_algo = ((self.cfg.get("flight_sheet") or {}).get("algo") or "").lower()
         if algo and fs_algo and algo != fs_algo:
             return "stock", {}
@@ -2995,6 +3349,8 @@ class Daemon(object):
             log.warning("GPUs or driver changed, measured hashrates reset (benchmarks will run again)")
             self.state["measured"] = {}
             self.state.pop("bench_failed", None)
+            self.state.pop("tuned_oc", None)  # tuned for the old GPUs
+            self.state.pop("autotune", None)
         self.state["gpu_signature"] = sig
 
     def bench_pool(self, key):
@@ -3092,7 +3448,7 @@ class Daemon(object):
         def oc_text(key, c):
             """Which OC the coin gets: its coin line, its algo's oc line, the flight sheet's, or none."""
             label = self.oc_for(dict(c, key=key))[0]
-            return {key: "coin", "hive": "flight sheet", "stock": "none"}.get(label, "algo")
+            return {key: "coin", "hive": "flight sheet", "stock": "none", "tuned": "tuned"}.get(label, "algo")
 
         def row(key, c, profit, nxt):
             m = self.state["measured"].get(key) or {}
@@ -3133,6 +3489,49 @@ class Daemon(object):
                 self.bench_queue.append(k)
         log.info("benchmark requested: %s", ", ".join(keys))
         return list(self.bench_queue)
+
+    AUTOTUNE_AFTER_SEC = 1800  # autotune: once the coin has been mined this long without OC
+
+    def eco_score(self, key):
+        """score(hashrate H/s, watts) for the eco tuning: profit after electricity (BTC/day) when
+        'option power_cost' and the coin's profit are known, else hashrate per watt."""
+        r = getattr(self, "ranking", None) or {}
+        rev, price = (r.get("revs") or {}).get(key), r.get("btc_usd")
+        if getattr(self, "power_cost", 0) and rev and price and key in self.coins and self.hashrate(key):
+            hs0 = self.hashrate(key)
+            gross = rev + ((r.get("detail") or {}).get(key) or {}).get("power_btc", 0)
+            per_hs, per_w = gross / hs0, power_cost_btc(1, self.power_cost, price)
+            return lambda h, w: h * per_hs - w * per_w
+        return lambda h, w: h / w
+
+    def maybe_autotune(self, now):
+        """option autotune=perf|eco: tune the OC of the coin mined, once per algo, when it runs
+        without any OC (no oc line, no flight sheet OC for it, not tuned yet)."""
+        if self.autotune == "off" or self.bench or self.tune or self.tune_request or self.force:
+            return
+        if not self.child or not self.child.alive() or now - self.child.started < self.AUTOTUNE_AFTER_SEC:
+            return
+        key = self.child.coin["key"]
+        if key not in self.coins or not has_nvidia():
+            return
+        algo = (self.coins[key].get("algo") or "").lower()
+        tried = self.state.setdefault("autotune", {})
+        if not algo or algo in tried:
+            return
+        label = self.oc_for(self.coins[key])[0]
+        if label == "hive":
+            hive = self.hive_oc() or {}
+            if any(v != "0" for f, v in hive.items() if f != "pl"):
+                return  # the flight sheet's own OC
+        elif label != "stock":
+            return
+        tried[algo] = {"t": now, "goal": self.autotune, "coin": key}
+        save_json(self.state_path, self.state)
+        try:
+            note = self.request_tune(key, None, "auto", goal=self.autotune)
+            log.info("autotune: %s", note)
+        except HiveSwitchError as e:
+            log.warning("autotune %s: %s", key, e)
 
     def maybe_bench(self, now):
         if not self.child or not self.child.alive() or self.child.coin["key"] not in self.coins:
@@ -3239,7 +3638,7 @@ class Daemon(object):
         self.start(b["back"], "after benchmark", record=False)
 
     # -- OC tuning -------------------------------------------------------- #
-    def request_tune(self, key, pl, what="core", step=None, minutes=None, validate=None, keep=None):
+    def request_tune(self, key, pl, what="core", step=None, minutes=None, validate=None, keep=None, goal="perf"):
         """Queue an OC tuning of a coin's algo, from the local API. The power limit is required:
         tuning never goes above it. step: MHz per step (default 15 on the core); minutes: measure
         time per step (default 3, plus 1 min to settle); validate: minutes of the final run
@@ -3248,14 +3647,19 @@ class Daemon(object):
         key = (key or "").upper()
         if key not in self.coins:
             raise HiveSwitchError("tune: unknown coin %r (coins: %s)" % (key, ", ".join(self.coins)))
-        try:
-            pl = int(pl)
-        except (TypeError, ValueError):
-            raise HiveSwitchError("tune: give the power limit in W, e.g. pl=280 (it is never exceeded)")
-        if not 100 <= pl <= 500:
-            raise HiveSwitchError("tune: pl=%d W is out of range (100-500)" % pl)
-        if what not in ("core", "mem"):
-            raise HiveSwitchError("tune: what=%r, expected core or mem" % what)
+        if what not in ("core", "mem", "auto"):
+            raise HiveSwitchError("tune: what=%r, expected auto, core or mem" % what)
+        if goal not in ("perf", "eco"):
+            raise HiveSwitchError("tune: goal=%r, expected perf or eco" % goal)
+        if what == "auto" and pl in (None, ""):
+            pl = None  # the OC's own power limit, else the GPUs' default one (begin_tune)
+        else:
+            try:
+                pl = int(pl)
+            except (TypeError, ValueError):
+                raise HiveSwitchError("tune: give the power limit in W, e.g. pl=280 (it is never exceeded)")
+            if not 100 <= pl <= 500:
+                raise HiveSwitchError("tune: pl=%d W is out of range (100-500)" % pl)
         def number(name, v, lo, hi, default):
             if v in (None, ""):
                 return default
@@ -3281,9 +3685,10 @@ class Daemon(object):
         if self.tune or self.tune_request:
             raise HiveSwitchError("tune: already running (stop it with /tune?stop=1)")
         self.tune_request = {"key": key, "pl": pl, "what": what, "step": step, "minutes": minutes,
-                             "validate": validate, "keep": kept}
-        return ("OC tuning of %s (%s, %s) queued: pl %d W, step %s MHz, %d min per step, %d min validation%s"
-                % (key, self.coins[key]["algo"], what, pl, step or "default", minutes, validate,
+                             "validate": validate, "keep": kept, "goal": goal}
+        return ("OC tuning of %s (%s, %s%s) queued: pl %s W, step %s MHz, %d min per step, %d min validation%s"
+                % (key, self.coins[key]["algo"], what, " " + goal if what == "auto" else "",
+                   pl or "of the OC (or the GPU default)", step or "default", minutes, validate,
                    ", GPU %s kept" % ",".join(map(str, kept)) if kept else ""))
 
     def stop_tune(self):
@@ -3303,7 +3708,9 @@ class Daemon(object):
                 "step": tu.step, "step_minutes": t["measure_sec"] // 60, "validate_minutes": t["validate_sec"] // 60,
                 "buses": t["buses"], "start": tu.start, "final": list(tu.good), "first_hs": tu.first,
                 "best_hs": tu.best, "states": list(tu.state), "why": list(tu.why), "steps": t["steps"],
-                "phase": tu.phase}
+                "phase": tu.phase, "what": t.get("what"), "goal": t.get("goal"),
+                "stage": getattr(tu, "stage_name", None), "profile": getattr(tu, "profile", None),
+                "stages": [[n, lines] for n, lines in getattr(tu, "stages", [])]}
 
     def tune_status(self):
         if not self.tune:
@@ -3331,14 +3738,25 @@ class Daemon(object):
             else:
                 base = {} if label == "stock" else oc
             base = dict(normalize_oc(base))
-            base["pl"] = str(req["pl"])
+            if req["pl"]:
+                base["pl"] = str(req["pl"])
+            elif base["pl"] == "0":  # auto, no power limit in the OC: the GPUs' default one
+                default = gpu_default_pl()
+                if not default:
+                    raise HiveSwitchError("no power limit in the OC and nvidia-smi gives no default one: give pl=")
+                base["pl"] = " ".join(map(str, default))
+            req["pl"] = base["pl"]
             buses = gpu_buses()
             if not buses:
                 raise HiveSwitchError("nvidia-smi gives no GPU")
             keep = req.get("keep") or []
             if any(i >= len(buses) for i in keep):
                 raise HiveSwitchError("keep=%s: this rig has GPU 0 to %d" % (",".join(map(str, keep)), len(buses) - 1))
-            tuner = OcTuner(base, len(buses), req["what"], step=req.get("step"), keep=keep)
+            if req["what"] == "auto":
+                tuner = AutoTuner(base, len(buses), req.get("goal") or "perf", keep=keep,
+                                  eco_score=self.eco_score(key))
+            else:
+                tuner = OcTuner(base, len(buses), req["what"], step=req.get("step"), keep=keep)
             binary = ensure_miner(job["miner"])
         except Exception as e:
             log.warning("OC tune %s: cannot start (%s)", key, e)
@@ -3347,6 +3765,7 @@ class Daemon(object):
         back = self.child.coin["key"] if self.child and self.child.coin["key"] in self.coins else key
         self.tune = {"key": key, "job": job, "binary": binary, "back": back, "tuner": tuner, "buses": buses,
                      "started": now, "xids": 0, "algo": job.get("algo") or key, "stop": False, "steps": [],
+                     "what": req["what"], "goal": req.get("goal") if req["what"] == "auto" else None,
                      "measure_sec": req.get("minutes", self.TUNE_MEASURE_SEC // 60) * 60,
                      "validate_sec": req.get("validate", self.TUNE_VALIDATE_SEC // 60) * 60}
         log.info("OC tune %s (%s): %s from %s, step %d, pl %s W fixed; about %d min per step, then a "
@@ -3354,6 +3773,9 @@ class Daemon(object):
                  tuner.field, " ".join(map(str, tuner.start)), tuner.step, req["pl"],
                  (self.TUNE_SETTLE_SEC + self.tune["measure_sec"]) // 60, self.tune["validate_sec"] // 60,
                  self.api_port)
+        if req["what"] == "auto":
+            log.info("OC tune %s: automatic (%s): first a probe of what the algo needs (3 steps), then "
+                     "the clocks that matter, then a validation", key, req.get("goal") or "perf")
         hive_message("info", "hiveswitch: OC tuning of %s started (pl %s W)" % (key, req["pl"]))
         self.tune_apply(now, restart=not (self.child and self.child.alive() and self.child.coin["key"] == key))
 
@@ -3370,7 +3792,8 @@ class Daemon(object):
         n = len(t["buses"])
         t["round"] = {"started": now, "hashing": None, "samples": [[] for _ in range(n)], "zero": [0] * n,
                       "rej": None, "acc": None, "restarted": restart, "w": [[] for _ in range(n)], "temp": [[] for _ in range(n)],
-                      "mhz": [[] for _ in range(n)], "checked": False, "relocked": []}
+                      "mhz": [[] for _ in range(n)], "checked": False, "relocked": [],
+                      "pcap": [[] for _ in range(n)], "memutil": [[] for _ in range(n)]}
         self.tune_check_locks("applied")
 
     def tune_check_locks(self, when):
@@ -3440,6 +3863,11 @@ class Daemon(object):
                 r["w"][i].append(rd[0])
                 r["temp"][i].append(rd[1])
                 r["mhz"][i].append(rd[2])
+        if t.get("what") == "auto":
+            for i, rd in enumerate(gpu_extra_readings()[:len(t["buses"])]):
+                if rd:
+                    r["pcap"][i].append(1.0 if rd[0] else 0.0)
+                    r["memutil"][i].append(rd[1])
         for i, v in enumerate(per):
             if v:
                 r["samples"][i].append(v)
@@ -3477,9 +3905,13 @@ class Daemon(object):
                            "mhz": [round(median(x)) if x else None for x in r["mhz"]],
                            "event": why, "bad": sorted(bad), "locks": r.get("locks") or [],
                            "relocked": r.get("relocked") or []})
-        if tu.phase == "base" and not why and not any(hs):
+        if tu.phase in ("base", "probe") and not why and not any(hs):
             return self.end_tune(None, "the miner gives no hashrate per GPU, cannot tune with it")
-        action = tu.result(hs, bad, why)
+        avg = lambda x: sum(x) / len(x) if x else None
+        action = tu.result(hs, bad, why, w=[median(x) if x else None for x in r["w"]],
+                           mhz=[median(x) if x else None for x in r["mhz"]],
+                           extra={"pcap": [avg(x) for x in r.get("pcap") or []],
+                                  "memutil": [median(x) if x else None for x in r.get("memutil") or []]})
         log.info("OC tune %s: %s %s -> %s%s; next: %s", t["key"], tu.field, " ".join(map(str, before)),
                  " ".join(fmt_hashrate(h) if h else "-" for h in hs),
                  " (%s on GPU %s)" % (why, ",".join(map(str, sorted(bad))) or "?") if why else "",
@@ -3500,7 +3932,24 @@ class Daemon(object):
             res["last"] = list(t["steps"][-1]["values"]) if t["steps"] else list(tu.cur)
             res.pop("final", None)
             res["summary"] = tu.summary(last=res["last"])
-        if reason == "done":
+        if reason == "done" and t.get("what") == "auto":
+            algo = (t["algo"] or "").lower()
+            final = normalize_oc(tu.final_oc())
+            line = oc_line(t["algo"], final)
+            res["line"] = line
+            res["summary"] = tu.summary()
+            if algo in self.oc_by_algo:
+                note = ("your Extra config has an oc line for %s: it is used, not this one. To use this one, "
+                        "put it in place of yours: %s" % (algo, line))
+            else:
+                self.state.setdefault("tuned_oc", {})[algo] = {"oc": final, "goal": t.get("goal"), "t": now,
+                                                               "coin": t["key"]}
+                note = ("used from now on for %s (no oc line for it in Extra config; an oc line would win): %s"
+                        % (algo, line))
+            log.info("OC tune %s (automatic, %s) done in %d min:\n  %s\n  %s\n  Full report: --tune-status",
+                     t["key"], t.get("goal"), res["minutes"], "\n  ".join(tu.summary()), note)
+            hive_message("success", "hiveswitch: OC tuning of %s done, %s" % (t["key"], note))
+        elif reason == "done":
             line = oc_line(t["algo"], tu.final_oc())
             res["line"] = line
             log.info("OC tune %s done in %d min:\n  %s\n  Put this line in Extra config (hiveswitch does "
@@ -3641,7 +4090,7 @@ class Daemon(object):
                         elif q.get("coin"):
                             body = {"note": daemon.request_tune(q["coin"], q.get("pl"), q.get("what") or "core",
                                                                 q.get("step"), q.get("minutes"), q.get("validate"),
-                                                                q.get("keep")),
+                                                                q.get("keep"), q.get("goal") or "perf"),
                                     "follow": "tail -f /var/log/miner/custom/hiveswitch.log | grep 'OC tune'"}
                         else:
                             body = daemon.tune_status()
@@ -3751,6 +4200,7 @@ class Daemon(object):
                         self.start_fee(now)
                     elif not self.in_fee:
                         self.maybe_bench(now)
+                        self.maybe_autotune(now)
                 if now - self.last_sample >= self.SAMPLE_SEC:
                     self.last_sample = now
                     self.sample()
@@ -3770,9 +4220,9 @@ class Daemon(object):
 
 def tune_cli(args):
     """--tune / --tune-status / --tune-stop: talk to the running hiveswitch."""
-    if args.tune and not args.pl:
-        print("--pl is required with --tune: the power limit (W) used while tuning, never exceeded, "
-              "e.g. --tune PRL --pl 280")
+    if args.tune and not args.pl and args.what != "auto":
+        print("--pl is required with --tune (except --what auto): the power limit (W) used while tuning, "
+              "never exceeded, e.g. --tune PRL --pl 280")
         return 2
     url = "http://127.0.0.1:%d/tune" % args.api_port
     if args.tune_status and not (args.tune or args.tune_stop):
@@ -3786,7 +4236,11 @@ def tune_cli(args):
     if args.tune_stop:
         url += "?stop=1"
     elif args.tune:
-        url += "?coin=%s&pl=%d&what=%s" % (args.tune, args.pl, args.what)
+        url += "?coin=%s&what=%s" % (args.tune, args.what)
+        if args.pl:
+            url += "&pl=%d" % args.pl
+        if args.what == "auto":
+            url += "&goal=%s" % args.goal
         for name in ("step", "minutes", "validate"):
             if getattr(args, name) is not None:
                 url += "&%s=%d" % (name, getattr(args, name))
@@ -3812,7 +4266,12 @@ def main(argv=None):
     p.add_argument("--tune", metavar="COIN", help="tune the OC of COIN's algo on the running hiveswitch "
                    "(needs --pl); prints the oc line to put in Extra config at the end")
     p.add_argument("--pl", type=int, help="power limit in W for --tune, never exceeded")
-    p.add_argument("--what", choices=("core", "mem"), default="core", help="clock to tune (default core)")
+    p.add_argument("--what", choices=("auto", "core", "mem"), default="core",
+                   help="clock to tune (default core); auto: finds what the algo needs and tunes it, the "
+                        "result is used at once when Extra config has no oc line for the algo")
+    p.add_argument("--goal", choices=("perf", "eco"), default="perf",
+                   help="with --what auto: perf (most hashrate) or eco (profit after electricity, "
+                        "or hashrate per watt: lowers the power limit)")
     p.add_argument("--step", type=int, help="MHz per step for --tune (default 15 on the core, 25 on a "
                    "memory lock, 100 on a memory offset)")
     p.add_argument("--minutes", type=int, help="measure time per step for --tune (default 3, plus 1 to settle)")
