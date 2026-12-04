@@ -2263,6 +2263,88 @@ class OcValidate(object):
         return ["GPU%d validation: %s" % (i, self.why[i] or self.phase) for i in range(self.n)]
 
 
+class OcChoice(object):
+    """Tuning v3: tries a few values of one field, one per round on every GPU (e.g. the memory
+    clocks the driver can lock, from the highest down); each GPU keeps the value with the best
+    score, if it beats its start by OcTuner.MIN_GAIN. A GPU error or no hashrate on a value only
+    rules that value out for that GPU. Same interface as OcTuner."""
+
+    MIN_GAIN = OcTuner.MIN_GAIN
+
+    def __init__(self, base, gpus, field, values, keep=(), score=None):
+        self.base, self.n, self.field = normalize_oc(base), gpus, field
+        self.values, self.keep = list(values), {i for i in keep if 0 <= i < gpus}
+        self.score_fn = score
+        self.start = per_gpu_values(self.base, field, gpus)
+        self.good, self.cur = list(self.start), list(self.start)
+        self.first, self.best, self.best_score = [None] * gpus, [None] * gpus, [None] * gpus
+        self.state = ["kept" if i in self.keep else "climb" for i in range(gpus)]
+        self.why = [""] * gpus
+        self.phase, self.i, self.retried, self.error = "base", -1, False, None
+        self.step, self.fine, self.direction, self.fail_at = 0, 0, -1, [None] * gpus
+
+    def oc(self):
+        d = dict(self.base)
+        d[self.field] = " ".join(str(x) for x in self.cur)
+        return d
+
+    def final_oc(self):
+        d = dict(self.base)
+        d[self.field] = " ".join(str(x) for x in self.good)
+        return d
+
+    def score(self, h, w):
+        return self.score_fn(h, w) if self.score_fn and w else h
+
+    def result(self, hs, bad=(), unattributed=None, w=None, **_):
+        bad = set(bad) - self.keep
+        w = list(w or [None] * self.n)
+        if unattributed and not bad:
+            if not self.retried:
+                self.retried = True
+                return "next"
+            bad = set(range(self.n)) - self.keep
+        self.retried = False
+        if self.phase == "base":
+            if bad or any(not hs[i] for i in range(self.n) if i not in self.keep):
+                self.error = "the starting OC is not stable (%s)" % (unattributed or "GPU error")
+                return "abort"
+            self.first, self.best = list(hs), list(hs)
+            self.best_score = [self.score(hs[i], w[i]) if hs[i] else None for i in range(self.n)]
+            self.phase = "climb"
+        else:
+            v = self.values[self.i]
+            for i in range(self.n):
+                if i in self.keep:
+                    continue
+                if i in bad or not hs[i]:
+                    self.why[i] = "%s at %d" % (unattributed or "GPU error" if i in bad else "no hashrate", v)
+                    continue
+                sc = self.score(hs[i], w[i])
+                if sc > self.best_score[i] + abs(self.best_score[i]) * self.MIN_GAIN:
+                    self.good[i], self.best[i], self.best_score[i] = v, hs[i], sc
+                    self.why[i] = ""
+        self.i += 1
+        if self.i < len(self.values):
+            self.cur = [self.start[i] if i in self.keep else self.values[self.i] for i in range(self.n)]
+            return "next"
+        self.cur = list(self.good)
+        self.state = ["kept" if i in self.keep else "chosen" for i in range(self.n)]
+        self.phase = "validate"
+        return "done"
+
+    def summary(self, last=None):
+        out = []
+        for i in range(self.n):
+            gain = ""
+            if self.first[i] and self.best[i]:
+                gain = " (%+.1f %%)" % ((self.best[i] / self.first[i] - 1) * 100)
+            out.append("GPU%d %s %s -> %s%s, tried %s%s" % (i, self.field, self.start[i], self.good[i], gain,
+                                                         " ".join(map(str, self.values)),
+                                                         "; " + self.why[i] if self.why[i] else ""))
+        return out
+
+
 class AutoTuner(object):
     """Automatic tuning ("--tune COIN --what auto", option autotune), v3: no setting to give.
       1. probe (OcProbe): which clock the algo needs;
@@ -2284,12 +2366,13 @@ class AutoTuner(object):
     HOT = 65
 
     def __init__(self, base, gpus, goal="perf", keep=(), eco_score=None, pl_min=100, priced=False,
-                 hints=None, core_max=None):
+                 hints=None, core_max=None, mem_locks=None):
         if goal not in ("perf", "eco"):
             raise HiveSwitchError("tune: goal=%r, expected perf or eco" % goal)
         self.goal, self.n, self.keep, self.pl_min = goal, gpus, list(keep), pl_min
         self.eco_score = eco_score or (lambda h, w: h / w)
         self.priced, self.core_max = priced, core_max
+        self.mem_locks = list(mem_locks or [])  # memory clocks the driver can lock, lower than stock
         hints = hints or {}
         temps = list(hints.get("temp_max") or [])
         self.hot = [i < len(temps) and temps[i] is not None and temps[i] >= self.HOT for i in range(gpus)]
@@ -2339,10 +2422,16 @@ class AutoTuner(object):
         gain = {"core": p["core"] or 0, "mem": p["memory"] or 0}
         failed = {"core" if k == "core" else "mem" for k in p["failed"]}
         plan = ["raise %s" % d for d in sorted(gain, key=lambda d: -gain[d]) if gain[d] >= self.SIG and d not in failed]
+        mem_unneeded = gain["mem"] < self.SIG and "mem" not in failed
+        # memory locked low: fewer watts for the memory, more for the core when the power limit
+        # holds it back (rig2, PRL at 280 W: mem 810 = +12 % over stock), or less electricity
+        lock_low = mem_unneeded and self.mem_locks and (p.get("power_capped") or (self.goal == "eco" and self.priced))
+        if lock_low:
+            plan.insert(0, "lock mem low")
         if gain["core"] < self.SIG and "core" not in failed:
             plan.append("lower core")
         if self.goal == "eco":
-            if self.priced and gain["mem"] < self.SIG and "mem" not in failed:
+            if self.priced and mem_unneeded and not lock_low:
                 plan.append("lower mem")
             plan.append("lower pl")
         return plan
@@ -2384,6 +2473,8 @@ class AutoTuner(object):
             return OcTuner(base, self.n, field="core_lock", direction=-1, step=30, fine=15,
                            score=(lambda h, w: h / w) if self.goal == "perf" else self.eco_score,
                            max_loss=loss, min_value=900, **common)
+        if name == "lock mem low":
+            return OcChoice(base, self.n, "mem_lock", self.mem_locks, keep=self.keep, score=score)
         if name == "lower mem":  # electricity priced, the algo does not need the memory: fewer watts
             if mem_locked or not any(v > 0 for v in per_gpu_values(base, "mem_offset", self.n)):
                 return None  # locked (already low) or at the stock clock: never below it
@@ -2414,6 +2505,46 @@ class AutoTuner(object):
             out.append("%s:" % name)
             out += ["  " + x for x in lines]
         return out
+
+
+def parse_supported_mem_clocks(text):
+    """`nvidia-smi -q -d SUPPORTED_CLOCKS` -> {memory clock: highest graphics clock with it} per GPU
+    (a list). Read on rig2 (3080, driver 580): memory 9501, 9251, 5001, 810 with graphics up to
+    2100 MHz, 405 with graphics up to 420 only."""
+    gpus, cur, mem = [], None, None
+    for line in (text or "").splitlines():
+        if re.match(r"^GPU [0-9A-Fa-f:.]+\s*$", line.strip()):
+            cur = {}
+            gpus.append(cur)
+            continue
+        m = re.match(r"^\s*(Memory|Graphics)\s*:\s*(\d+)\s*MHz", line)
+        if not m or cur is None:
+            continue
+        if m.group(1) == "Memory":
+            mem = int(m.group(2))
+            cur.setdefault(mem, 0)
+        elif mem is not None:
+            cur[mem] = max(cur[mem], int(m.group(2)))
+    return gpus
+
+
+def gpu_mem_locks(min_core=1000):
+    """Memory clocks (MHz) every GPU can lock, below its highest one, with which the core can still
+    run at min_core MHz or more, highest first (rig2 3080: 9251, 5001, 810). [] if unknown."""
+    exe = shutil.which("nvidia-smi")
+    if not exe:
+        return []
+    try:
+        out = subprocess.run([exe, "-q", "-d", "SUPPORTED_CLOCKS"], capture_output=True, text=True,
+                             timeout=20).stdout
+    except Exception:
+        return []
+    gpus = parse_supported_mem_clocks(out)
+    if not gpus or not all(gpus):
+        return []
+    common = set.intersection(*[{m for m, g in x.items() if g >= min_core} for x in gpus])
+    top = min(max(x) for x in gpus)
+    return sorted((m for m in common if m < top), reverse=True)
 
 
 def gpu_core_max():
@@ -4003,7 +4134,8 @@ class Daemon(object):
             if req["what"] == "auto":
                 score, priced = self.tune_score(key)
                 tuner = AutoTuner(base, len(buses), req.get("goal") or "perf", keep=keep, eco_score=score,
-                                  priced=priced, hints=self.card_hints(), core_max=gpu_core_max())
+                                  priced=priced, hints=self.card_hints(), core_max=gpu_core_max(),
+                                  mem_locks=gpu_mem_locks())
             else:
                 tuner = OcTuner(base, len(buses), req["what"], step=req.get("step"), keep=keep)
             binary = ensure_miner(job["miner"])

@@ -272,18 +272,23 @@ It runs:
 1. a **probe** of 3 steps: the starting OC, the core 60 MHz higher, the memory faster
    (unlocked, or +500 MHz offset). It tells what the algo needs: the core clock, the memory
    clock, both, or neither (power bound). A clock matters when it gives 1 % or more.
-2. **raise** the clocks that matter (the one that helps most first), each GPU on its own, with
+2. when the algo does not need the memory and the power limit holds the GPUs back (or with the
+   profit after electricity as goal): **lock the memory low**, trying each memory clock the
+   driver supports below the stock one (read from `nvidia-smi -q -d SUPPORTED_CLOCKS`; on a 3080:
+   9251, 5001, 810 MHz) and keeping the best one per GPU. The watts the memory no longer uses go
+   to the core: on a 3080 at 280 W, Pearl gets about 12 % more with the memory at 810 MHz.
+3. **raise** the clocks that matter (the one that helps most first), each GPU on its own, with
    **decreasing steps**: core +30 MHz, memory offset +200 MHz while each step pays; after a step
    that fails or brings nothing, half the step from the last good value (core 15 MHz, memory
    100 MHz). There is no step cap: a GPU climbs until it fails at the small step (it then keeps
    one small step below its last stable value), stops gaining, reaches the driver's highest core
    clock, or reaches **75 C** (from 70 C it climbs by small steps only).
-3. **lower the core** (locked, 30 then 15 MHz per step, from the clock it ran at) when the algo
+4. **lower the core** (locked, 30 then 15 MHz per step, from the clock it ran at) when the algo
    does not need it, as long as the hashrate stays (0.5 %);
-4. with the profit after electricity as goal: **lower the memory** when the algo does not need
-   it (offset 200 then 100 MHz per step, never below the stock clock, only with `power_cost`),
+5. with the profit after electricity as goal: **lower the memory** when the algo does not need
+   it and was not locked low (offset 200 then 100 MHz per step, never below the stock clock),
    then **lower the power limit** (10 then 5 W per step, from the measured draw);
-5. one long **validation** run of the result; a GPU failing there goes one step back.
+6. one long **validation** run of the result; a GPU failing there goes one step back.
 
 Each step settles 1 min, then ends as soon as every GPU's hashrate is steady (its median over
 the last 30 s within 0.1 % of the 30 s before, after at least 1 min of measure), at most

@@ -1694,6 +1694,51 @@ class AutoTune(unittest.TestCase):
         self.assertLess(int(hs.normalize_oc(tu.final_oc())["mem_offset"].split()[0]), 1500)
         self.assertGreaterEqual(int(hs.normalize_oc(tu.final_oc())["mem_offset"].split()[0]), 0)  # never below stock
 
+    def test_power_capped_locks_the_memory_low(self):
+        # core-bound GPUs held back by the power limit (PRL at 280 W on rig2): the memory locked at
+        # 810 frees watts for the core
+        sim = SimGpus("core", core_max=2100)
+        tu = hs.AutoTuner({"pl": "250"}, 2, "perf", mem_locks=[9251, 5001, 810])
+        self.assertEqual(sim.tune(tu, rounds=400), "done")
+        self.assertTrue(tu.profile["power_capped"])
+        self.assertEqual([n for n, _ in tu.stages][:2], ["probe", "lock mem low"])
+        final = hs.normalize_oc(tu.final_oc())
+        self.assertEqual(final["mem_lock"], "810")
+        self.assertGreater(sum(sim.run(tu.final_oc())[0]), sum(sim.run({"pl": "250"})[0]) * 1.1)
+        self.assertIn("mem_lock 0 -> 810", "\n".join(tu.summary()))
+
+    def test_memory_algo_keeps_its_memory(self):
+        sim = SimGpus("memory")
+        tu = hs.AutoTuner({"pl": "400"}, 2, "perf", mem_locks=[9251, 5001, 810])
+        self.assertEqual(sim.tune(tu, rounds=400), "done")
+        self.assertNotIn("lock mem low", [n for n, _ in tu.stages])
+
+    def test_supported_memory_clocks(self):
+        text = "\n".join(["GPU 00000000:03:00.0", "    Supported Clocks",
+                          "        Memory                                         : 9501 MHz",
+                          "            Graphics                                   : 2100 MHz",
+                          "            Graphics                                   : 210 MHz",
+                          "        Memory                                         : 9251 MHz",
+                          "            Graphics                                   : 2100 MHz",
+                          "        Memory                                         : 810 MHz",
+                          "            Graphics                                   : 2100 MHz",
+                          "        Memory                                         : 405 MHz",
+                          "            Graphics                                   : 420 MHz",
+                          "GPU 00000000:04:00.0",
+                          "        Memory                                         : 9501 MHz",
+                          "            Graphics                                   : 2100 MHz",
+                          "        Memory                                         : 810 MHz",
+                          "            Graphics                                   : 2085 MHz"])
+        gpus = hs.parse_supported_mem_clocks(text)
+        self.assertEqual(gpus[0], {9501: 2100, 9251: 2100, 810: 2100, 405: 420})
+        saved = hs.shutil.which, hs.subprocess.run
+        hs.shutil.which = lambda name: "/usr/bin/nvidia-smi"
+        hs.subprocess.run = lambda *a, **k: type("R", (), {"stdout": text})()
+        try:
+            self.assertEqual(hs.gpu_mem_locks(), [810])  # 9251 not on GPU1, 405 too slow for the core
+        finally:
+            hs.shutil.which, hs.subprocess.run = saved
+
     def test_hints_found(self):
         sim = SimGpus("memory", mem_max=11000)  # fails above +1500
         tu = hs.AutoTuner({"pl": "400"}, 2, "perf")
