@@ -1292,6 +1292,22 @@ class DaemonZpool(unittest.TestCase):
         with open(self.cfg, "w") as f:
             json.dump(raw, f)
 
+    def test_verthash_needs_its_data_file(self):
+        status = dict(Zpool.STATUS, verthash={"name": "verthash", "port": 6144, "fees": 1,
+                                              "estimate_last24h": "0.0001", "mbtc_mh_factor": 1})
+        with mock.patch.object(Zpool, "STATUS", status):
+            with self.assertLogs(hs.log, "INFO") as logs:
+                d = hs.Daemon(self.cfg, 0)
+            self.assertNotIn("ZP-VERTHASH", d.coins)  # not supported without the option
+            self.assertIn("option verthash_dat=", "\n".join(logs.output))
+            dat = os.path.join(self.tmp, "verthash.dat").replace(os.sep, "/")  # shlex: no backslashes
+            self.write_extra("kryptex wallet=krx/w coins=PRL\nzpool wallet=RAddr pay=RVN\noption verthash_dat=" + dat)
+            self.assertNotIn("ZP-VERTHASH", hs.Daemon(self.cfg, 0).coins)  # the file is missing
+            open(dat, "w").close()
+            d = hs.Daemon(self.cfg, 0)
+            self.assertEqual(d.coins["ZP-VERTHASH"]["extra_args"], ["--verthash-dat-path", dat])
+            self.assertIn("--verthash-dat-path", hs.MINERS["srbminer"]["args"](d.job("ZP-VERTHASH"), 4000))
+
     def test_ban(self):
         d0 = hs.Daemon(self.cfg, 0)
         zp = sorted(k for k in d0.coins if k.startswith("ZP-"))

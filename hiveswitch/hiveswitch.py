@@ -829,7 +829,7 @@ OPTION_KEYS = {
     "threshold": ("switch", "threshold_pct"), "confirm": ("switch", "confirm_minutes"),
     "hold": ("switch", "min_hold_minutes"), "force": ("switch", "force_coin"),
     "autobench": ("switch", "benchmark"), "power_cost": ("switch", "power_cost"), "ban": ("switch", "ban"),
-    "auto_update": ("auto_update", None),
+    "auto_update": ("auto_update", None), "verthash_dat": ("verthash_dat", None),
     "notify": ("notify", "*"), "notify_top": ("notify", "top"), "notify_switch": ("notify", "switch"),
     "notify_new": ("notify", "new_coin"), "notify_bench": ("notify", "bench"),
     "notify_close": ("notify", "close"), "notify_daily": ("notify", "daily"),
@@ -957,6 +957,8 @@ def parse_simple_config(text):
                 section, name = OPTION_KEYS[k]
                 if section == "auto_update":
                     out["auto_update"] = to_bool(v)
+                elif section == "verthash_dat":
+                    out["verthash_dat"] = v
                 elif section == "display":
                     out.setdefault("display", {})[name] = v
                     Units(**out["display"])  # validates the value
@@ -2106,11 +2108,14 @@ class Daemon(object):
     share_mark = None
     rev_detail = {}
     banned = {}                # coins of option ban (set in __init__)
+    verthash_dat = None        # option verthash_dat: Verthash data file (set in __init__)
+    verthash_noted = False
 
     def __init__(self, config_path, api_port, switch_opts=None):
         self.cfg = load_config(config_path)
         self.worker = read_worker_name()
-        self.coins = build_coins(self.cfg, self.worker)
+        self.verthash_dat = self.cfg["extra"].get("verthash_dat") or None
+        self.coins = self.data_files(build_coins(self.cfg, self.worker))
         self.zpool = self.cfg["extra"].get("zpool")
         self.zpool_status = {}
         if self.zpool:
@@ -2217,8 +2222,8 @@ class Daemon(object):
         except Exception as e:
             log.warning("zpool: cannot read %s (%s)", ZPOOL_STATUS_URL, e)
             return {}
-        new = {k: c for k, c in zpool_coins(self.zpool, self.zpool_status, self.worker).items()
-               if k not in self.coins and k not in getattr(self, "banned", {})}
+        new = self.data_files({k: c for k, c in zpool_coins(self.zpool, self.zpool_status, self.worker).items()
+                               if k not in self.coins and k not in getattr(self, "banned", {})})
         for k in [k for k in new if k in getattr(self, "ban", ())]:
             self.banned[k] = new.pop(k)
         if new:
@@ -2226,6 +2231,28 @@ class Daemon(object):
             log.info("zpool: %d algos paid in %s to %s: %s", len(new), self.zpool.get("currency") or "BTC",
                      self.zpool["address"], ", ".join(sorted(new)))
         return self.zpool_status
+
+    def data_files(self, coins):
+        """Coins whose algo needs a data file the miner does not make: Verthash (verthash.dat,
+        over 1 GB, made by VerthashMiner --gen-verthash-data or cpuminer-opt --verify) is only
+        mined with 'option verthash_dat=/path/verthash.dat', passed to SRBMiner as
+        --verthash-dat-path. Without it SRBMiner 3.9.2 stayed at 0 H/s with no error (rig2,
+        2026-12-04). Returns coins without the ones left out."""
+        out = {}
+        for key, c in coins.items():
+            if (c.get("algo") or "").lower() != "verthash":
+                out[key] = c
+            elif self.verthash_dat and os.path.isfile(self.verthash_dat):
+                c = dict(c, extra_args=list(c.get("extra_args") or []) + ["--verthash-dat-path", self.verthash_dat])
+                out[key] = c
+            elif not self.verthash_noted:
+                self.verthash_noted = True
+                if self.verthash_dat:
+                    log.warning("%s: verthash data file %s not found, skipped", key, self.verthash_dat)
+                else:
+                    log.info("%s: Verthash needs its data file verthash.dat, not supported without "
+                             "'option verthash_dat=/path/verthash.dat' (see the README), skipped", key)
+        return out
 
     def revenues(self):
         zstatus = self.refresh_zpool() if self.zpool else {}  # may add coins

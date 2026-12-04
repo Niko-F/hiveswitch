@@ -158,6 +158,7 @@ On one or several `option` lines:
 | `notify_daily=08:00` `notify_close=5` | HiveOS messages, see [HiveOS messages](#hiveos-messages) |
 | `notify_top=off` `notify_switch=off` `notify_new=off` `notify_bench=off` `notify=off` | turn messages off (`notify=off`: all four) |
 | `auto_update=off` | stay on the installed version |
+| `verthash_dat=/home/user/verthash.dat` | enables Verthash (zpool `ZP-VERTHASH`, or a `pool` line with `algo=verthash`): its data file, passed to SRBMiner. Verthash is not supported without it. The file (over 1 GB) is made once with [VerthashMiner](https://github.com/CryptoGraphics/VerthashMiner) `--gen-verthash-data verthash.dat` or [cpuminer-opt](https://github.com/JayDDee/cpuminer-opt/blob/master/verthash-help.txt) `--algo verthash --verify`, and can be copied from another computer |
 
 An option this version does not know (one of a newer version) is skipped with a warning in the
 log and a HiveOS message; the other options of the line still apply and the rig keeps mining.
