@@ -794,7 +794,7 @@ class Benchmark(unittest.TestCase):
         self.measured("RVN", 3)
         text = d.bench_status_text()
         self.assertIn("autobench on:", text)
-        self.assertIn("mining it: measured all the time", text)
+        self.assertIn("realtime measuring  <- mining", text)
         self.assertIn("measured 3 d ago, again in 27 d", text)
         self.assertIn("180.00 MH/s", text)
         self.assertIn("<- mining", text)
@@ -1078,13 +1078,22 @@ oc pearlhash core=180 core_lock=1860,1875,1875,1875 mem_lock=810 pl=280
         self.assertEqual(list(e["coins"]), ["ERG"])
         self.assertEqual(e["ignored"], ["RVN fee=1", "notify daily=08:00"])
 
+    def test_unknown_option_skipped(self):
+        # rig2, 2026-12-04: an option of a newer version stopped an older hiveswitch (no mining for 3 min)
+        with self.assertLogs("hiveswitch", "WARNING") as logs:
+            e = hs.parse_extra("kryptex wallet=krxABC coins=ERG\noption unit=usd future_ban=ZP-X notify_close=5")
+        self.assertEqual(e["display"], {"unit": "usd"})
+        self.assertEqual(e["notify"], {"close": "5"})
+        self.assertEqual(e["unknown_options"], ["future_ban=ZP-X"])
+        self.assertIn("option future_ban=ZP-X unknown", "\n".join(logs.output))
+
     def test_json_still_works(self):
         e = hs.parse_extra('{"coins": {"RVN": {}}, "oc": {"kawpow": {"pl": 300}}}')
         self.assertEqual(e["oc"]["kawpow"]["pl"], 300)
         self.assertEqual(hs.parse_extra("  "), {})
 
     def test_errors(self):
-        for bad in ("oc kawpow speed=9", "option fast=1", "oc core=100", "option autobench=maybe",
+        for bad in ("oc kawpow speed=9", "oc core=100", "option autobench=maybe",
                     '{"coins": ', "kryptex wallet=krxA", "kryptex coins=RVN", "kryptex wallet=krxA coins=FOO",
                     "kryptex wallet=krxA coins=RVN colour=red", "kryptex wallet=krxA coins=RVN; pool coin=RVN "
                     "algo=kawpow url=stratum+tcp://h:1 wallet=W", "coin RVN fee=1",
@@ -1120,17 +1129,17 @@ class UpdateOnBadConfig(unittest.TestCase):
 
     def test_unreadable_config_tries_update(self):
         self.updated = True
-        self.run_main("option future_option=1")
+        self.run_main("option unit=parsec")
         self.assertEqual(self.calls, ["update", "restart"])
 
     def test_no_update_available(self):
         self.updated = False
-        self.assertEqual(self.run_main("option future_option=1"), 1)
+        self.assertEqual(self.run_main("option unit=parsec"), 1)
         self.assertEqual(self.calls, ["update"])
 
     def test_auto_update_off_respected(self):
         self.updated = True
-        self.assertEqual(self.run_main("option future_option=1; option auto_update=off"), 1)
+        self.assertEqual(self.run_main("option unit=parsec; option auto_update=off"), 1)
         self.assertEqual(self.calls, [])
 
 
@@ -1290,6 +1299,10 @@ class DaemonZpool(unittest.TestCase):
         d.refresh_zpool()  # zpool algos added later stay banned
         self.assertNotIn(zp[0], d.coins)
         self.assertIn("NOPE matches no coin", "\n".join(logs.output))
+        rows = {l.split()[0]: l for l in d.bench_status_text().splitlines() if l.strip()}
+        self.assertIn("banned (option ban)", rows[zp[0]])  # still listed
+        self.assertIn("banned (option ban)", rows["RVN"])
+        self.assertNotIn("banned", rows["PRL"])
         self.write_extra("kryptex wallet=krx/w coins=PRL\noption ban=PRL")
         with self.assertRaises(hs.HiveSwitchError):
             hs.Daemon(self.cfg, 0)
@@ -1795,7 +1808,7 @@ class NotifyOptions(unittest.TestCase):
         self.assertEqual(hs.parse_notify(None), hs.NOTIFY_DEFAULTS)
         self.assertEqual(hs.parse_notify({"daily": "21h", "close": "off", "new": "no"})["daily"], (21, 0))
         for bad in ("option notify_daily=25:00", "option notify_close=abc", "option notify_top=maybe",
-                    "option notify_loud=on", "option unit=yen", "option period=year", "option notify=sometimes"):
+                    "option unit=yen", "option period=year", "option notify=sometimes"):
             with self.assertRaises(hs.HiveSwitchError, msg=bad):
                 hs.parse_simple_config(bad)
 

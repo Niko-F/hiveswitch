@@ -853,7 +853,7 @@ def parse_simple_config(text):
     A line of another form (the syntax before 1.1.0) is skipped with a warning.
     """
     out = {"coins": {}, "oc": {}, "switch": {}}
-    oc_targets, coin_opts, ignored = {}, [], []
+    oc_targets, coin_opts, ignored, unknown_opts = {}, [], [], []
     for raw in re.split(r"[\n;]", text):
         line = re.sub(r"(^|\s)#.*$", "", raw).strip()
         if not line:
@@ -951,8 +951,9 @@ def parse_simple_config(text):
             if pos or not kv:
                 fail("write 'option key=value ...' (known: %s)" % ", ".join(OPTION_KEYS))
             for k, v in kv.items():
-                if k not in OPTION_KEYS:
-                    fail("unknown option %r (known: %s)" % (k, ", ".join(OPTION_KEYS)))
+                if k not in OPTION_KEYS:  # maybe an option of a newer version: the rig keeps mining
+                    unknown_opts.append("%s=%s" % (k, v))
+                    continue
                 section, name = OPTION_KEYS[k]
                 if section == "auto_update":
                     out["auto_update"] = to_bool(v)
@@ -1004,6 +1005,12 @@ def parse_simple_config(text):
         hive_message("warning", "hiveswitch: Extra config, %d line(s) of an older syntax skipped ('%s'). "
                      "See the README, Extra config" % (len(ignored), ignored[0]))
         out["ignored"] = ignored
+    if unknown_opts:
+        log.warning("Extra config: option %s unknown to hiveswitch %s, skipped (an option of a newer version? "
+                    "known: %s)", ", ".join(unknown_opts), VERSION, ", ".join(OPTION_KEYS))
+        hive_message("warning", "hiveswitch %s: Extra config, option %s unknown, skipped"
+                     % (VERSION, ", ".join(unknown_opts)))
+        out["unknown_options"] = unknown_opts
     return out
 
 
@@ -2098,6 +2105,7 @@ class Daemon(object):
     notify = NOTIFY_DEFAULTS   # optional HiveOS messages (set in __init__)
     share_mark = None
     rev_detail = {}
+    banned = {}                # coins of option ban (set in __init__)
 
     def __init__(self, config_path, api_port, switch_opts=None):
         self.cfg = load_config(config_path)
@@ -2110,10 +2118,11 @@ class Daemon(object):
         # option ban=ZP-FIROPOW,XEL: coins never mined nor benchmarked (zpool algos added later too)
         ban = str((self.cfg["extra"].get("switch") or {}).get("ban") or "")
         self.ban = {b.upper() for b in re.split(r"[,\s]+", ban) if b}
+        self.banned = {}  # banned coins: still listed by --bench-status
         if self.ban:
             banned = [k for k in list(self.coins) if k in self.ban]
             for k in banned:
-                del self.coins[k]
+                self.banned[k] = self.coins.pop(k)
             if not self.coins:
                 raise HiveSwitchError("option ban=%s leaves no coin to mine" % ",".join(sorted(self.ban)))
             log.info("option ban: not mined nor benchmarked: %s", ", ".join(sorted(self.ban)))
@@ -2209,7 +2218,9 @@ class Daemon(object):
             log.warning("zpool: cannot read %s (%s)", ZPOOL_STATUS_URL, e)
             return {}
         new = {k: c for k, c in zpool_coins(self.zpool, self.zpool_status, self.worker).items()
-               if k not in self.coins and k not in getattr(self, "ban", ())}
+               if k not in self.coins and k not in getattr(self, "banned", {})}
+        for k in [k for k in new if k in getattr(self, "ban", ())]:
+            self.banned[k] = new.pop(k)
         if new:
             self.coins.update(new)
             log.info("zpool: %d algos paid in %s to %s: %s", len(new), self.zpool.get("currency") or "BTC",
@@ -2976,7 +2987,7 @@ class Daemon(object):
     def bench_info(self, key, now, current=None):
         """(needed, reason) for the automatic benchmark of a coin, in the autobench mode."""
         if key == current:
-            return False, "mining it: measured all the time"
+            return False, "realtime measuring"
         m = self.state["measured"].get(key) or {}
         why = None
         if not m:
@@ -3040,7 +3051,7 @@ class Daemon(object):
         revs, price = r.get("revs") or {}, r.get("btc_usd")
         # by profit, highest first; coins without a profit (not measured, no data) after them
         keys = sorted(self.coins, key=lambda k: (k not in revs, -revs.get(k, 0)))
-        width = max([len(k) for k in self.coins] + [4])
+        width = max([len(k) for k in list(self.coins) + list(self.banned)] + [4])
         out.append("%-*s  %-12s  %-14s  %-12s  %-10s  %s" % (width, "coin", "algo", "hashrate", "profit",
                                                             "last bench", "next benchmark"))
         for key in keys:
@@ -3053,6 +3064,12 @@ class Daemon(object):
             out.append("%-*s  %-12s  %-14s  %-12s  %-10s  %s%s%s" % (
                 width, key, c.get("algo") or "?", fmt_hashrate(hs) if hs else "-", profit, last,
                 "due: " if needed else "", why, "  <- mining" if key == cur else ""))
+        for key in sorted(self.banned):
+            m = self.state["measured"].get(key) or {}
+            hs = m.get("hs") if m.get("n", 0) >= self.MIN_SAMPLES else None
+            out.append("%-*s  %-12s  %-14s  %-12s  %-10s  %s" % (
+                width, key, self.banned[key].get("algo") or "?", fmt_hashrate(hs) if hs else "-", "-",
+                fmt_age(now - m["bench"]) + " ago" if m.get("bench") else "-", "banned (option ban)"))
         return "\n".join(out) + "\n"
 
     def bench_failed(self, key, now, detail=None):

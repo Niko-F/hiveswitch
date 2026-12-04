@@ -153,11 +153,14 @@ On one or several `option` lines:
 | `power_cost=0.15` | electricity price per kWh, in the currency of `unit`: the GPUs' draw on each coin is deducted from its profit (see [Profit ranking](#profit-ranking)). Not set: not deducted |
 | `threshold=5` `confirm=30` `hold=60` | switch only if the best coin leads by `threshold` % for `confirm` minutes, and never before `hold` minutes on a coin |
 | `force=RVN` | always mine this coin (to test it) |
-| `ban=ZP-FIROPOW,XEL` | never mine nor benchmark these coins (names as in `--bench-status`; zpool algos are `ZP-ALGO`) |
+| `ban=ZP-FIROPOW,XEL` | never mine nor benchmark these coins (names as in `--bench-status`, which still lists them as banned; zpool algos are `ZP-ALGO`) |
 | `autobench=new` | automatic benchmarks: `off`, `new` (default), `on`, `full`, see [Benchmarks](#benchmarks) |
 | `notify_daily=08:00` `notify_close=5` | HiveOS messages, see [HiveOS messages](#hiveos-messages) |
 | `notify_top=off` `notify_switch=off` `notify_new=off` `notify_bench=off` `notify=off` | turn messages off (`notify=off`: all four) |
 | `auto_update=off` | stay on the installed version |
+
+An option this version does not know (one of a newer version) is skipped with a warning in the
+log and a HiveOS message; the other options of the line still apply and the rig keeps mining.
 
 <details><summary>JSON form (also accepted)</summary>
 
