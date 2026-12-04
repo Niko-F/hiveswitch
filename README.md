@@ -507,8 +507,10 @@ e.g. `https://github.com/Niko-F/hiveswitch/releases/download/v1.0.0/hiveswitch-1
 
 ## Commands
 
-All from the rig's shell (Hive Shell or SSH), while hiveswitch runs. `hs` below stands for
-`python3 /hive/miners/custom/hiveswitch/hiveswitch.py` (`alias hs='python3 /hive/miners/custom/hiveswitch/hiveswitch.py'`).
+All from the rig's shell (Hive Shell or SSH), while hiveswitch runs. hiveswitch installs two
+commands when it starts: `hiveswitch` and its short name `hs` (`hs` is left alone if the rig
+already has another command of that name). Both stand for
+`python3 /hive/miners/custom/hiveswitch/hiveswitch.py`.
 
 **See what it does**
 
