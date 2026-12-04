@@ -295,9 +295,16 @@ the last 30 s within 0.1 % of the 30 s before, after at least 1 min of measure),
 `--minutes` (3 by default): about 2 min per step instead of 4. The validation always runs whole.
 Climbing stops after 4 hours in all, then the validation runs. What a tuning learns about each
 card is kept for the next ones: a GPU that reached 65 C climbs by small steps from the start, and
-the memory offset that failed on another algo is approached by small steps. With the profit
-after electricity as goal, every step is judged on it, so a clock that costs more watts than
-it brings is not raised.
+the memory or core offset that failed on another algo is approached by small steps. With the
+profit after electricity as goal, every step is judged on it, so a clock that costs more watts
+than it brings is not raised.
+
+Looking for a card's limit means going past it now and then. Most errors are harmless (the
+miner restarts, the step is undone), but a GPU can also hang until a reboot (`Xid 79`, `119`,
+`120` or `154`). The tuning then ends at once with a HiveOS message asking for a reboot; the
+other GPUs mine again with your OC. The value that hung that GPU is never tried again: later
+tunings stop two small steps below it. A tuning cut short (hiveswitch restarted, rig rebooted)
+shows as interrupted in `--tune-status`, with the steps it had measured.
 
 An `oc` line in Extra config always wins over a tuned OC: the end message then gives the line to
 put in place of yours. A GPU or driver change forgets the tuned OCs and what was learned.

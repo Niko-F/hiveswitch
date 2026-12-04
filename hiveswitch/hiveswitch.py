@@ -1788,6 +1788,10 @@ def apply_oc(oc, label):
     return True
 
 
+# fields whose value can hang a GPU when raised (fatal Xid): kept per GPU in card_hints
+TUNE_FATAL_FIELDS = ("core_offset", "core_lock", "mem_offset", "mem_lock")
+
+
 def mark_interrupted_tune(state):
     """At start: a tuning saved as running (saved after each step) was cut short by a restart of
     hiveswitch (crash, reboot). Mark it so; returns True if it was."""
@@ -1938,6 +1942,7 @@ class OcTuner(object):
         self.fine = int(fine) if fine else self.step
         self.gstep = [self.fine if hot and i < len(hot) and hot[i] else self.step for i in range(gpus)]
         self.max_value, self.near = max_value, list(near) if near else None
+        self.ceiling = None  # per GPU, a value that hung it (fatal Xid) before: stay 2 fine steps below
         self.max_fails = max_fails or self.MAX_FAILS
         self.fail_at = [None] * gpus  # lowest value that failed (going up)
         self.direction, self.score_fn, self.max_loss = direction, score, max_loss
@@ -2000,6 +2005,15 @@ class OcTuner(object):
             if near is not None and self.direction > 0 and self.good[i] + 2 * self.gstep[i] >= near:
                 self.gstep[i] = self.fine  # close to where this GPU failed on another algo
             nxt = self.good[i] + self.gstep[i] * self.direction
+            c = self.ceiling[i] if self.ceiling and i < len(self.ceiling) else None
+            if c is not None and self.direction > 0:
+                lim = c - 2 * self.fine
+                if nxt > lim and self.gstep[i] > self.fine:
+                    self.gstep[i] = self.fine
+                    nxt = self.good[i] + self.fine
+                if nxt > lim:
+                    self.state[i], self.why[i] = "max", "hung the GPU at %d before" % c
+                    continue
             if self.max_value is not None and nxt > self.max_value and self.gstep[i] > self.fine:
                 self.gstep[i] = self.fine
                 nxt = self.good[i] + self.fine * self.direction
@@ -2407,6 +2421,9 @@ class AutoTuner(object):
         temps = list(hints.get("temp_max") or [])
         self.hot = [i < len(temps) and temps[i] is not None and temps[i] >= self.HOT for i in range(gpus)]
         self.mem_fail = list(hints.get("mem_offset_fail") or []) or None
+        self.core_fail = list(hints.get("core_offset_fail") or []) or None
+        # values that hung a GPU (fatal Xid: reboot needed) on an earlier tuning, per field
+        self.fatal = {f: list(hints.get(f + "_fatal") or []) or None for f in TUNE_FATAL_FIELDS}
         self.stage, self.stage_name = OcProbe(base, gpus, keep), "probe"
         self.plan, self.profile, self.error, self.seed = None, None, None, None
         self.stages, self.history, self.tuners = [], [], []
@@ -2492,12 +2509,15 @@ class AutoTuner(object):
             tu = OcTuner(base, self.n, "core", step=30, fine=15, hot=self.hot, score=score, **common)
             if tu.field == "core_lock":
                 tu.max_value = self.core_max
-            return tu
+            else:
+                tu.near = self.core_fail
+            return self.with_ceiling(tu)
         if name == "raise mem":  # memory offsets go far (+2000 and more on GDDR6X)
             if mem_locked:
-                return OcTuner(base, self.n, "mem", step=50, fine=25, hot=self.hot, score=score, **common)
-            return OcTuner(base, self.n, "mem", step=200, fine=100, hot=self.hot, near=self.mem_fail,
-                           score=score, **common)
+                return self.with_ceiling(OcTuner(base, self.n, "mem", step=50, fine=25, hot=self.hot,
+                                                 score=score, **common))
+            return self.with_ceiling(OcTuner(base, self.n, "mem", step=200, fine=100, hot=self.hot,
+                                             near=self.mem_fail, score=score, **common))
         if name == "lower core":  # not locked: first locked at the clock it runs at (OcTuner)
             loss = 0.005 if self.goal == "perf" else 0.05
             return OcTuner(base, self.n, field="core_lock", direction=-1, step=30, fine=15,
@@ -2517,16 +2537,31 @@ class AutoTuner(object):
                            max_loss=0.10, min_value=self.pl_min, **common)
         return None
 
+    def with_ceiling(self, tu):
+        """A value that hung a GPU before is never tried again: the climb stops 2 fine steps
+        below it, approached by fine steps."""
+        c = self.fatal.get(tu.field)
+        if c:
+            c = (c + [None] * self.n)[:self.n]
+            near = ((tu.near or []) + [None] * self.n)[:self.n]
+            tu.ceiling = c
+            tu.near = [min(x for x in (a, b) if x is not None) if (a is not None or b is not None) else None
+                       for a, b in zip(near, c)]
+        return tu
+
     def hints_found(self):
-        """What this tuning learned about the GPUs, for the next ones: the lowest memory offset
-        that failed on each GPU (None: none failed)."""
-        fail = [None] * self.n
-        for tu in self.tuners:
-            if tu.field == "mem_offset" and tu.direction > 0:
-                for i, v in enumerate(tu.fail_at):
-                    if v is not None and (fail[i] is None or v < fail[i]):
-                        fail[i] = v
-        return {"mem_offset_fail": fail}
+        """What this tuning learned about the GPUs, for the next ones: the lowest memory and core
+        offsets that failed on each GPU (None: none failed)."""
+        out = {}
+        for field in ("mem_offset", "core_offset"):
+            fail = [None] * self.n
+            for tu in self.tuners:
+                if tu.field == field and tu.direction > 0:
+                    for i, v in enumerate(tu.fail_at):
+                        if v is not None and (fail[i] is None or v < fail[i]):
+                            fail[i] = v
+            out[field + "_fail"] = fail
+        return out
 
     def summary(self, last=None):
         out = []
@@ -3889,12 +3924,18 @@ class Daemon(object):
                 if v is not None and (temps[i] is None or v > temps[i]):
                     temps[i] = v
         h["temp_max"] = temps[:n]
-        found = tu.hints_found() if hasattr(tu, "hints_found") else {}
-        fails = list(h.get("mem_offset_fail") or []) + [None] * n
-        for i, v in enumerate((found.get("mem_offset_fail") or [])[:n]):
-            if v is not None and (fails[i] is None or v < fails[i]):
-                fails[i] = v
-        h["mem_offset_fail"] = fails[:n]
+        found = tu.hints_found() if t.get("what") == "auto" and hasattr(tu, "hints_found") else {}
+        fatal = t.get("fatal") or {}
+        if fatal.get("field") in TUNE_FATAL_FIELDS:
+            found[fatal["field"] + "_fatal"] = [fatal["gpus"].get(i) for i in range(n)]
+        for key in ["mem_offset_fail", "core_offset_fail"] + [f + "_fatal" for f in TUNE_FATAL_FIELDS]:
+            if key not in found and key not in h:
+                continue
+            vals = list(h.get(key) or []) + [None] * n
+            for i, v in enumerate((found.get(key) or [])[:n]):
+                if v is not None and (vals[i] is None or v < vals[i]):
+                    vals[i] = v
+            h[key] = vals[:n]
 
     def autotune_candidate(self):
         """The coin to tune next: earning at least AUTOTUNE_NEAR of the top coin, best first, its
@@ -4252,6 +4293,13 @@ class Daemon(object):
             log.warning("OC tune: GPU error %s", ", ".join("Xid %d on %s" % (c, p) for _, p, c in new))
             fatal = [(p, c) for _, p, c in new if c in self.XID_FATAL]
             if fatal:  # the GPU is gone until a reboot: another step would only make it worse
+                tu = t["tuner"]
+                hung = sorted({idx[xid_bus(p)] for p, _ in fatal if xid_bus(p) in idx})
+                if hung and tu.phase not in ("base", "validate") and getattr(tu, "direction", 1) > 0:
+                    # rig2, PRL: GPU1's GSP hung 0-5 s after its core offset went from +270 to +300
+                    t["fatal"] = {"field": tu.field, "gpus": {i: tu.cur[i] for i in hung}}
+                    log.warning("OC tune: GPU %s hung at %s %s: never tried again on these GPUs",
+                                ",".join(map(str, hung)), tu.field, " ".join(str(tu.cur[i]) for i in hung))
                 t["steps"].append({"t": now, "phase": t["tuner"].phase, "values": list(t["tuner"].cur),
                                    "hs": [None] * len(t["buses"]), "event": "GPU error (fatal)",
                                    "bad": sorted(bad)})
@@ -4437,7 +4485,7 @@ class Daemon(object):
             res["last"] = list(t["steps"][-1]["values"]) if t["steps"] else list(tu.cur)
             res.pop("final", None)
             res["summary"] = tu.summary(last=res["last"])
-        if t.get("what") == "auto":
+        if t.get("what") == "auto" or t.get("fatal"):
             self.save_card_hints(t)
         if reason == "done" and t.get("what") == "auto":
             algo = (t["algo"] or "").lower()

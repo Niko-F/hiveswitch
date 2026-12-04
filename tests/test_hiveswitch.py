@@ -2491,9 +2491,13 @@ class TuneDaemon(unittest.TestCase):
         d = self.d
         d.request_tune("PRL", "280", step="15", minutes="3", validate="30")
         d.begin_tune(self.clock[0])
-        self.clock[0] += 5
-        d.tick_tune(self.clock[0])
-        self.xids.append((self.clock[0], "0000:22:00", 154))  # rig2: GPU Reset Required
+        for _ in range(500):  # up to the climb
+            self.clock[0] += 5
+            d.tick_tune(self.clock[0])
+            if d.tune["tuner"].phase == "climb" and d.tune["steps"]:
+                break
+        cur = list(d.tune["tuner"].cur)
+        self.xids.append((self.clock[0], "0000:22:00", 154))  # rig2: GPU Reset Required (GPU1, bus 34)
         d.tick_tune(self.clock[0] + 5)
         self.assertIsNone(d.tune)
         res = d.state["tune"]
@@ -2501,6 +2505,29 @@ class TuneDaemon(unittest.TestCase):
         self.assertIn("reboot", res["error"])
         self.assertEqual(res["steps"][-1]["event"], "GPU error (fatal)")
         self.assertEqual(d.starts, ["PRL"])
+        # the value that hung GPU1 is kept for the next tunings on this rig
+        self.assertEqual(d.state["card_hints"]["core_lock_fatal"], [None, cur[1]])
+
+    def test_value_that_hung_a_gpu_is_never_tried_again(self):
+        tu = hs.AutoTuner({"core_offset": "240", "pl": "280"}, 2,
+                          hints={"core_offset_fatal": [None, 300], "core_offset_fail": [255, None]})
+        st = tu.make_stage("raise core", tu.stage.oc())
+        self.assertEqual(st.field, "core_offset")
+        self.assertEqual(st.ceiling, [None, 300])
+        self.assertEqual(st.near, [255, 300])
+        st.good, st.phase = [240, 240], "climb"
+        st._up()
+        self.assertEqual(st.cur, [255, 255])  # near a known failure: fine steps (15)
+        st.good = list(st.cur)
+        st._up()
+        st.good = list(st.cur)
+        st._up()
+        self.assertEqual(st.cur[1], 270)  # 2 fine steps below the value that hung it
+        st.good = list(st.cur)
+        st._up()
+        self.assertEqual(st.state[1], "max")
+        self.assertIn("hung the GPU at 300", st.why[1])
+        self.assertEqual(st.cur[0], 300)  # GPU0 never hung: it climbs on
 
     def test_running_tune_is_saved_and_marked_interrupted(self):
         d = self.d
