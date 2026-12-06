@@ -31,7 +31,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-VERSION = "1.1.6"
+VERSION = "1.1.7"
 USER_AGENT = "hiveswitch/" + VERSION
 WTM_COINS_URL = "https://whattomine.com/coins.json"
 # BTC price in USD, to show profits in $/day (first answering source wins)
@@ -234,6 +234,19 @@ def split_pool_url(url):
     m = re.match(r"^\s*(?:([a-z0-9+]+)://)?(.+?)\s*$", url or "", re.I)
     scheme = (m.group(1) or "").lower()
     return m.group(2), ("ssl" in scheme or "tls" in scheme)
+
+
+def pool_reachable(url, timeout=5):
+    """True if the pool's host resolves and its port accepts a TCP connection (nothing is sent).
+    Tells a network outage from a miner that cannot hash (rig2, 2026-12-05: an Ethernet link that
+    kept dropping made a dev fee slot look like an unsupported GPU)."""
+    hostport, _ = split_pool_url(url)
+    host, _, port = (hostport or "").rpartition(":")
+    try:
+        socket.create_connection((host.strip("[]"), int(port)), timeout).close()
+        return True
+    except (OSError, ValueError):
+        return False
 
 
 def srb_pool_args(job):
@@ -2944,6 +2957,7 @@ class Daemon(object):
         self.fee = DevFeeLedger(self.state, period=DEV_FEE_PERIOD_SEC)
         self.in_fee = False
         self.fee_retry_at = 0
+        self.bench_retry_at = 0
         self.autobench = autobench_mode(opts.get("benchmark", "new"))  # automatic benchmarks, see AUTOBENCH_MODES
         disp = self.cfg["extra"].get("display") or {}
         self.units = Units(disp.get("unit"), disp.get("period"))  # profit display, fiat of the BTC price
@@ -4037,7 +4051,7 @@ class Daemon(object):
         if self.bench_queue:  # asked from the shell: no waiting
             return self.start_bench(self.bench_queue.pop(0), now)
         if (self.autobench == "off" or self.force or len(self.coins) < 2
-                or now - self.child.started < self.BENCH_AFTER_SEC):
+                or now - self.child.started < self.BENCH_AFTER_SEC or now < self.bench_retry_at):
             return
         key = self.bench_needed(now, self.child.coin["key"])
         if key:
@@ -4051,18 +4065,24 @@ class Daemon(object):
             log.warning("benchmark %s: cannot prepare %s (%s)", key, job["miner"], e)
             self.bench_failed(key, now)
             return
+        if not pool_reachable(job["url"]):  # network down: not a failure of the coin, keep mining
+            log.warning("benchmark %s: pool %s unreachable (network down?), retrying in 1 h", key, job["url"])
+            self.bench_retry_at = now + 3600
+            return
         log.info("benchmark %s (%s): mining it about %d min on your pool %s to measure the hashrate",
                  key, job["algo"], (self.BENCH_WARMUP_MIN_SEC + self.BENCH_MEASURE_SEC) // 60 + 1, job["url"])
         hive_message("info", "hiveswitch: benchmark %s (%s) for about 5 min, then back to %s"
                      % (key, job["algo"], self.child.coin["key"]))
         self.bench = {"key": key, "back": self.child.coin["key"], "started": now, "hashing": None, "samples": [],
-                      "logged": False}
+                      "logged": False, "url": job["url"]}
         self.launch(job)
 
     def tick_bench(self, now):
         b = self.bench
         if not self.child.alive():
-            return self.end_bench(None, "miner exited with code %s" % self.child.proc.returncode)
+            return self.end_bench(None, "the miner quit by itself (exit code %s) after %d s, %s" % (
+                self.child.proc.returncode, now - b["started"],
+                "before hashing" if b["hashing"] is None else "while measuring"))
         khs, _ = self.child.stats()
         if b["hashing"] is None:
             if khs > 0:
@@ -4117,6 +4137,9 @@ class Daemon(object):
             pending = self.state.setdefault("bench_notify", [])
             if key not in pending:
                 pending.append(key)
+        elif not pool_reachable(b.get("url", "")):  # the network, not the coin: not counted as a failure
+            log.warning("benchmark %s failed: %s, pool unreachable (network down?), retrying in 1 h", key, error)
+            self.bench_retry_at = now + 3600
         else:
             line = getattr(self.child, "error_line", lambda: None)() if self.child else None
             if line:
@@ -4666,7 +4689,12 @@ class Daemon(object):
             log.warning("dev fee: cannot prepare %s (%s), retrying in 1 h", job["miner"], e)
             self.fee_retry_at = now + 3600
             return
+        if not pool_reachable(job["url"]):  # network down: keep the user's miner, try again soon
+            log.warning("dev fee: pool %s unreachable (network down?), retrying in 5 min", job["url"])
+            self.fee_retry_at = now + 300
+            return
         self.launch(job)
+        self.fee_url = job["url"]
         self.in_fee = True
         self.fee_user_key = user_key
         self.fee_started = now
@@ -4692,6 +4720,11 @@ class Daemon(object):
                 self.fee_mining_since = now
                 log.info("dev fee: hashrate after %.0f s, slot timer started", now - self.fee_started)
             elif now - self.fee_started > 180:
+                if not pool_reachable(getattr(self, "fee_url", "")):  # the network, not the GPU
+                    log.warning("dev fee: no hashrate after 3 min, pool unreachable (network down?), "
+                                "retrying in 10 min")
+                    self.fee_retry_at = now + 600
+                    return self.end_fee("pool unreachable")
                 log.warning("dev fee: no hashrate after 3 min (GPU not supported?), retrying in 6 h")
                 self.fee_retry_at = now + 6 * 3600
                 return self.end_fee("no hashrate")

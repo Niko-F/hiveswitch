@@ -390,6 +390,8 @@ will be benchmarked again.
 
 - One coin at a time, once the current coin has run 10 minutes; never during an OC tuning.
 - A failed benchmark (no hashrate: GPU not supported, pool down) is retried after 24 h.
+  When the pool cannot be reached at all (network down), the benchmark is not started, or not
+  counted as a failure, and is tried again in 1 h.
   After 3 failures in a row the coin is **autobanned**: neither mined nor benchmarked, shown
   as `autobanned` in `--bench-status`. Only a manual `--bench COIN` that works lifts it (or a new
   pool or wallet for that coin).
@@ -575,6 +577,8 @@ hiveswitch mines 1 % of the time for the developer, in a short slot every 2 hour
 The slot mines the same coin as you, with the same miner and server, when it can: a Kryptex
 coin (on the developer's Kryptex account) or a zpool algo (paid in BTC to the developer). On any
 other coin, and on QUAI (Kryptex pays it only to a QUAI wallet), it mines Pearl (PRL) on Kryptex.
+When the network is down, the slot waits for it: your miner is not stopped for a pool that
+cannot be reached.
 
 ## License
 

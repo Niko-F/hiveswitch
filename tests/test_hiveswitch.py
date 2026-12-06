@@ -11,6 +11,9 @@ import hiveswitch as hs  # noqa: E402
 
 # never send a real HiveOS message from the tests (they also run on rigs, where `message` exists)
 hs.hive_message = lambda *a, **k: None
+# nor connect to a real pool (the network-down tests set it to False)
+real_pool_reachable = hs.pool_reachable
+hs.pool_reachable = lambda url, timeout=5: True
 
 
 class ParseHashrate(unittest.TestCase):
@@ -773,6 +776,82 @@ class Benchmark(unittest.TestCase):
             d.tick_bench(FakeChild.now)
         self.assertEqual(d.bench_failures("RVN"), (0, 0))
         self.assertFalse(d.autobanned("RVN"))  # a manual benchmark that works lifts the autoban
+
+    def unreachable(self, down):
+        hs.pool_reachable = (lambda url, timeout=5: False) if down else (lambda url, timeout=5: True)
+        self.addCleanup(setattr, hs, "pool_reachable", lambda url, timeout=5: True)
+
+    def test_network_down_is_not_a_failed_bench(self):
+        d = self.d
+        d.start("PRL", "test")
+        self.unreachable(True)  # before: the coin is not tried, the user's miner keeps running
+        d.request_bench("RVN")
+        d.maybe_bench(FakeChild.now)
+        self.assertIsNone(d.bench)
+        self.assertEqual(d.child.coin["key"], "PRL")
+        self.assertEqual(d.bench_retry_at, FakeChild.now + 3600)
+        self.assertEqual(d.bench_failures("RVN"), (0, 0))
+        self.unreachable(False)
+        d.request_bench("RVN")
+        d.maybe_bench(FakeChild.now)
+        self.assertEqual(d.bench["key"], "RVN")
+        d.child.alive = lambda: False  # the miner quits by itself, the network went down meanwhile
+        d.child.proc = mock.Mock(returncode=0)
+        self.unreachable(True)
+        FakeChild.now += 265
+        d.tick_bench(FakeChild.now)
+        self.assertIsNone(d.bench)
+        self.assertEqual(d.bench_failures("RVN"), (0, 0))  # not counted
+        self.assertEqual(d.child.coin["key"], "PRL")
+
+    def test_miner_that_quits_by_itself_is_said_so(self):
+        d = self.d
+        d.start("PRL", "test")
+        d.request_bench("RVN")
+        d.maybe_bench(FakeChild.now)
+        d.child.alive = lambda: False
+        d.child.proc = mock.Mock(returncode=0)
+        FakeChild.now += 265
+        with self.assertLogs(hs.log, "WARNING") as logs:
+            d.tick_bench(FakeChild.now)
+        self.assertTrue(any("the miner quit by itself (exit code 0) after 265 s, before hashing" in line
+                            for line in logs.output), logs.output)
+        self.assertEqual(d.bench_failures("RVN")[0], 1)
+
+    def test_dev_fee_waits_for_the_network(self):
+        d = self.d
+        d.start("PRL", "test")
+        self.unreachable(True)
+        d.start_fee(FakeChild.now)  # pool unreachable: the user's miner is not stopped
+        self.assertFalse(d.in_fee)
+        self.assertEqual(d.fee_retry_at, FakeChild.now + 300)
+        self.unreachable(False)
+        d.start_fee(FakeChild.now)
+        self.assertTrue(d.in_fee)
+        self.unreachable(True)  # the link drops during the slot: no hashrate, but the GPU is not blamed
+        FakeChild.now += 181
+        with self.assertLogs(hs.log, "WARNING") as logs:
+            d.tick_fee(FakeChild.now)
+        fee = [line for line in logs.output if "dev fee" in line]
+        self.assertTrue(fee and "pool unreachable" in fee[-1] and "GPU" not in fee[-1], logs.output)
+        self.assertFalse(d.in_fee)
+        self.assertEqual(d.fee_retry_at, FakeChild.now + 600)
+        self.unreachable(False)  # pool up and still no hashrate: as before
+        d.start_fee(FakeChild.now)
+        FakeChild.now += 181
+        d.tick_fee(FakeChild.now)
+        self.assertEqual(d.fee_retry_at, FakeChild.now + 6 * 3600)
+
+    def test_pool_reachable(self):
+        import socket
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        self.assertTrue(real_pool_reachable("stratum+tcp://127.0.0.1:%d" % port))
+        srv.close()
+        self.assertFalse(real_pool_reachable("stratum+tcp://127.0.0.1:%d" % port, 1))
+        self.assertFalse(real_pool_reachable("no-port-here"))
 
     def test_adaptive_warmup(self):
         d = self.d
