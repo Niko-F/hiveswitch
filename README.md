@@ -228,7 +228,7 @@ default power limit).
 
 - hiveswitch applies it with HiveOS `nvtool` just before starting the miner, and
   puts the flight sheet's OC (`/hive-config/nvidia-oc.conf`) back for the flight sheet's
-  algo (and the dev fee slot) and when the miner stops.
+  algo and when the miner stops (a dev fee slot keeps the OC of the coin you mine).
 - Another algo without an `oc` line runs at stock clocks (no offset, no lock) with the
   flight sheet's power limit: the flight sheet's OC is tuned for its own algo.
 - A coin's own OC (`coin` line) wins over its algo's `oc` line.
@@ -576,6 +576,8 @@ hiveswitch mines 1 % of the time for the developer, in a short slot every 2 hour
 72 s), to support the project. Slots are written to the log and shown in `/status`.
 The slot mines the same coin as you, with the same miner and server, when it can: a Kryptex
 coin (on the developer's Kryptex account) or a zpool algo (paid in BTC to the developer).
+The slot never switches you to another algo: on other coins (other pools, and QUAI on Kryptex,
+which pays only to a QUAI wallet) there is no fee slot. The log lists these coins at start.
 
 ## License
 

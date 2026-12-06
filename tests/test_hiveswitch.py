@@ -336,15 +336,13 @@ class DevFee(unittest.TestCase):
         self.assertGreater(hs.DevFeeLedger(st).s["owed"], 0)
 
     def test_route_same_region(self):
-        job = hs.dev_fee_job({"algo": "pearlhash", "url": "stratum+ssl://prl-us.kryptex.network:8048"})
+        job = hs.dev_fee_job({"algo": "pearlhash", "miner": "krig", "url": "stratum+ssl://prl-us.kryptex.network:8048"})
         self.assertEqual(job["url"], "stratum+ssl://prl-us.kryptex.network:8048")
         self.assertTrue(job["user"].endswith("/hiveswitch-fee"))
         self.assertEqual(job["miner"], "krig")
 
-    def test_route_fallback(self):
-        job = hs.dev_fee_job({"algo": "evrprogpow", "url": "stratum+tcp://evr.pool:1"})
-        self.assertEqual(job["algo"], "pearlhash")
-        self.assertIn("kryptex.network", job["url"])
+    def test_no_route_no_other_algo(self):  # never another algo: no fee slot at all
+        self.assertIsNone(hs.dev_fee_job({"algo": "evrprogpow", "miner": "srbminer", "url": "stratum+tcp://evr.pool:1"}))
 
     def test_route_kryptex_coin(self):  # auto-convert: same coin, miner and server on the krx account
         etc = dict(hs.kryptex_coin("ETC"), url="stratum+tcp://etc-eu.kryptex.network:7033", miner="srbminer")
@@ -352,7 +350,8 @@ class DevFee(unittest.TestCase):
         self.assertEqual((job["miner"], job["algo"], job["url"]), ("srbminer", "etchash", etc["url"]))
         self.assertTrue(job["user"].startswith("krx") and job["user"].endswith("/hiveswitch-fee"))
         quai = dict(hs.kryptex_coin("QUAI"), url="stratum+tcp://quai-kawpow-eu.kryptex.network:7043")
-        self.assertEqual(hs.dev_fee_job(quai)["algo"], "pearlhash")  # wallet only: Pearl
+        quai["miner"] = "rigel"
+        self.assertIsNone(hs.dev_fee_job(quai))  # wallet only: no fee slot (never Pearl instead)
 
     def test_route_zpool(self):  # same zpool algo, miner and server, paid in BTC to the developer
         coin = hs.zpool_coins({"address": "RUserAddr", "currency": "RVN", "region": "eu"},
@@ -1055,11 +1054,19 @@ class DaemonOverclock(unittest.TestCase):
         self.assertEqual(self.applied[-1][0], "kawpow")
         self.assertEqual(d.activity(d.child), "RVN")  # HiveOS line keeps the user's coin
         d.end_fee("test")
-        d.coins["RVN"]["urls"] = ["stratum+tcp://rvn.other.pool:7031"]  # not Kryptex: the fee mines Pearl
+        d.coins["RVN"]["urls"] = ["stratum+tcp://rvn.other.pool:7031"]  # not Kryptex: no fee slot
         d.start("RVN", "restart", record=False)
-        d.start_fee(FakeChild.now)  # pearlhash: HiveOS OC
-        self.assertEqual(self.applied[-1][0], "HiveOS (flight sheet)")
-        self.assertEqual(self.applied[-1][1]["mem_lock"], "810")
+        n = len(FakeChild.instances)
+        d.start_fee(FakeChild.now)
+        self.assertFalse(d.in_fee)
+        self.assertEqual(len(FakeChild.instances), n)  # the user's miner keeps running
+        self.assertEqual(self.applied[-1][0], "kawpow")
+        owed = d.fee.s["owed"]
+        d.accrue_fee(3600)  # and no fee is owed on that coin
+        self.assertEqual(d.fee.s["owed"], owed)
+        d.coins["RVN"]["urls"] = ["stratum+tcp://rvn.kryptex.network:7031"]
+        d.accrue_fee(3600)
+        self.assertGreater(d.fee.s["owed"], owed)
 
     def test_extra_oc_put_back_when_hiveos_applies_its_own(self):
         d = self.d

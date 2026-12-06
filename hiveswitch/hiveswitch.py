@@ -31,7 +31,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-VERSION = "1.1.7"
+VERSION = "1.1.8"
 USER_AGENT = "hiveswitch/" + VERSION
 WTM_COINS_URL = "https://whattomine.com/coins.json"
 # BTC price in USD, to show profits in $/day (first answering source wins)
@@ -377,40 +377,29 @@ def gpu_shares(kind, d):
 
 DEV_FEE_PCT = 1.0
 DEV_FEE_PERIOD_SEC = 2 * 3600  # one slot every 2 h: fewer miner restarts (each costs ~25 s)
-DEV_FEE_ROUTES = {
-    # algo of the user's coin -> where the fee is mined
-    "pearlhash": {"miner": "krig", "algo": "pearlhash", "url": "stratum+ssl://prl-eu.kryptex.network:8048",
-                  "user": "krxX3QVP4R/hiveswitch-fee", "pass": "x"},
-}
-DEV_FEE_FALLBACK = "pearlhash"  # route used when the user's algo has none
-# zpool coins: the fee slot mines the same zpool algo, same miner and server, paid in BTC here
+# The slot mines the user's own coin, with the same miner, algo and server: never another algo.
+# Kryptex coins with auto-convert go to the developer's krx account (pool.kryptex.com, 2026-12-04:
+# auto-convert "Yes" on every coin of KRYPTEX_COINS but QUAI, "Coming soon": QUAI pays only to a
+# QUAI wallet); zpool algos are paid in BTC to DEV_FEE_ZPOOL_ADDRESS. Any other coin: no fee slot.
+DEV_FEE_KRYPTEX_USER = "krxX3QVP4R/hiveswitch-fee"
 DEV_FEE_ZPOOL_ADDRESS = "bc1qyth27dcevzh95tp8yvca0khkr34jddyyfnkjyw"
+DEV_FEE_ROUTES_TEXT = "same coin, miner and server: Kryptex coins with auto-convert, zpool algos; none on other coins"
 
 
 def dev_fee_job(coin):
-    """Miner job for a fee slot while the user mines `coin`."""
-    algo = (coin.get("algo") or "").lower()
-    if coin.get("source") == "zpool" and coin.get("miner") and coin.get("url"):
-        return {"key": "DEVFEE", "miner": coin["miner"], "algo": coin.get("algo"), "url": coin["url"],
-                "user": DEV_FEE_ZPOOL_ADDRESS, "pass": "c=BTC,ID=hiveswitch-fee",
-                "extra_args": list(coin.get("extra_args") or [])}
-    host = split_pool_url(coin.get("url") or "")[0].split(":")[0].lower()
-    # Kryptex coins with auto-convert take the developer's krx account: the slot mines the same
-    # coin, miner and server (pool.kryptex.com, 2026-12-04: auto-convert "Yes" on every coin of
-    # KRYPTEX_COINS but QUAI, "Coming soon": wallet only, so it falls back to Pearl)
-    if (coin.get("miner") and host.endswith(".kryptex.network") and not host.startswith("quai")
-            and algo != DEV_FEE_FALLBACK):
-        return {"key": "DEVFEE", "miner": coin["miner"], "algo": coin.get("algo"), "url": coin["url"],
-                "user": DEV_FEE_ROUTES[DEV_FEE_FALLBACK]["user"], "pass": "x",
-                "extra_args": list(coin.get("extra_args") or [])}
-    route =DEV_FEE_ROUTES.get(algo) or DEV_FEE_ROUTES[DEV_FEE_FALLBACK]
-    job = {"key": "DEVFEE", "miner": route["miner"], "algo": route["algo"], "url": route["url"],
-           "user": route["user"], "pass": route["pass"], "extra_args": []}
-    user_host = split_pool_url(coin.get("url"))[0].split(":")[0]
-    route_host = split_pool_url(route["url"])[0].split(":")[0]
-    if algo == route["algo"] and user_host.endswith(".kryptex.network") and route_host.endswith(".kryptex.network"):
-        job["url"] = coin["url"]  # same Kryptex region as the user
-    return job
+    """Miner job for a fee slot while the user mines `coin`, or None when that coin has no fee
+    route (the slot never switches the user to another algo)."""
+    if not (coin.get("miner") and coin.get("url")):
+        return None
+    if coin.get("source") == "zpool":
+        user, pw = DEV_FEE_ZPOOL_ADDRESS, "c=BTC,ID=hiveswitch-fee"
+    else:
+        host = split_pool_url(coin["url"])[0].split(":")[0].lower()
+        if not host.endswith(".kryptex.network") or host.startswith("quai"):
+            return None
+        user, pw = DEV_FEE_KRYPTEX_USER, "x"
+    return {"key": "DEVFEE", "miner": coin["miner"], "algo": coin.get("algo"), "url": coin["url"],
+            "user": user, "pass": pw, "extra_args": list(coin.get("extra_args") or [])}
 
 
 class DevFeeLedger(object):
@@ -4682,6 +4671,8 @@ class Daemon(object):
     def start_fee(self, now):
         user_key = self.child.coin["key"]
         job = dev_fee_job(self.job(user_key))
+        if job is None:  # no fee route on this coin: nothing to mine for the developer
+            return
         slot = self.fee.s["owed"]
         try:
             ensure_miner(job["miner"])
@@ -4702,6 +4693,15 @@ class Daemon(object):
         self.fee_slot = slot
         log.info("dev fee: mining %.0f s for the developer (%s%% of mining time) as %s", slot, DEV_FEE_PCT,
                  job["user"])
+
+    def has_fee(self, key):
+        """True if a fee slot can mine `key` (same coin, miner and server for the developer)."""
+        return key in self.coins and dev_fee_job(self.job(key)) is not None
+
+    def accrue_fee(self, dt):
+        """Fee time accrues only while the user's coin has a fee route: none is owed on other coins."""
+        if self.has_fee(self.state.get("current")):
+            self.fee.accrue(dt)
 
     def end_fee(self, reason):
         self.in_fee = False
@@ -4833,7 +4833,7 @@ class Daemon(object):
                             "pools": {k: {"urls": c["urls"], "active": daemon.job(k)["url"]}
                                       for k, c in daemon.coins.items()},
                             "devfee": {"pct": DEV_FEE_PCT, "period_sec": DEV_FEE_PERIOD_SEC,
-                                       "active": daemon.in_fee, "routes": DEV_FEE_ROUTES}}
+                                       "active": daemon.in_fee, "routes": DEV_FEE_ROUTES_TEXT}}
                 else:
                     self.send_error(404)
                     return
@@ -4866,8 +4866,11 @@ class Daemon(object):
             if len(c["urls"]) > 1:
                 log.info("%s pools: %s (backups used if the first one fails)", key, ", ".join(c["urls"]))
         log.info("developer fee: %s%% of mining time (about %.0f s every %.0f min), mined for the hiveswitch "
-                 "developer. Thank you for supporting the project!", DEV_FEE_PCT,
+                 "developer on the coin you mine. Thank you for supporting the project!", DEV_FEE_PCT,
                  DEV_FEE_PERIOD_SEC * DEV_FEE_PCT / 100, DEV_FEE_PERIOD_SEC / 60)
+        nofee = [k for k in self.coins if not self.has_fee(k)]
+        if nofee:
+            log.info("no developer fee on %s (no slot on the same coin and pool)", ", ".join(nofee))
         for sig in (signal.SIGTERM, signal.SIGINT, getattr(signal, "SIGHUP", None)):
             if sig:
                 signal.signal(sig, self.stop)
@@ -4888,14 +4891,14 @@ class Daemon(object):
                     time.sleep(self.TICK_SEC)
                     continue
                 if self.bench:
-                    self.fee.accrue(dt)  # benchmarks mine on the user's own pool
+                    self.accrue_fee(dt)  # benchmarks mine on the user's own pool
                     self.tick_bench(now)
                     time.sleep(self.TICK_SEC)
                     continue
                 if self.tune_request and not self.tune:
                     self.begin_tune(now)
                 if self.tune:
-                    self.fee.accrue(dt)  # tuning mines on the user's own pool; fee slot after it
+                    self.accrue_fee(dt)  # tuning mines on the user's own pool; fee slot after it
                     self.tick_tune(now)
                     time.sleep(self.TICK_SEC)
                     continue
@@ -4910,7 +4913,7 @@ class Daemon(object):
                     self.check_tuned_errors()
                     self.check_pool(now)
                 if self.child and self.child.alive() and self.child.coin["key"] in self.coins:
-                    self.fee.accrue(dt)
+                    self.accrue_fee(dt)
                     if self.fee.due() and now >= self.fee_retry_at and now - self.child.started > 60:
                         self.start_fee(now)
                     elif not self.in_fee:
