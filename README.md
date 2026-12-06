@@ -575,10 +575,7 @@ serves new installs, the versioned one the auto-update.
 hiveswitch mines 1 % of the time for the developer, in a short slot every 2 hours (about
 72 s), to support the project. Slots are written to the log and shown in `/status`.
 The slot mines the same coin as you, with the same miner and server, when it can: a Kryptex
-coin (on the developer's Kryptex account) or a zpool algo (paid in BTC to the developer). On any
-other coin, and on QUAI (Kryptex pays it only to a QUAI wallet), it mines Pearl (PRL) on Kryptex.
-When the network is down, the slot waits for it: your miner is not stopped for a pool that
-cannot be reached.
+coin (on the developer's Kryptex account) or a zpool algo (paid in BTC to the developer).
 
 ## License
 
