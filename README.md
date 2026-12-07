@@ -165,7 +165,7 @@ On one or several `option` lines:
 | `autobench=new` | automatic benchmarks: `off`, `new` (default), `on`, `full`, see [Benchmarks](#benchmarks) |
 | `notify_daily=08:00` `notify_close=5` | HiveOS messages, see [HiveOS messages](#hiveos-messages) |
 | `notify_top=off` `notify_switch=off` `notify_new=off` `notify_bench=off` `notify=off` | turn messages off (`notify=off`: all four) |
-| `auto_update=off` | stay on the installed version |
+| `auto_update=off` `auto_update=6h` | stay on the installed version, or check for a new one at another interval than once a day (`12h`, `2d`...; at least `1h`) |
 | `verthash_dat=/home/user/verthash.dat` | enables Verthash (zpool `ZP-VERTHASH`, or a `pool` line with `algo=verthash`): its data file, passed to SRBMiner. Verthash is not supported without it. The file (over 1 GB) is made once with [VerthashMiner](https://github.com/CryptoGraphics/VerthashMiner) `--gen-verthash-data verthash.dat` or [cpuminer-opt](https://github.com/JayDDee/cpuminer-opt/blob/master/verthash-help.txt) `--algo verthash --verify`, and can be copied from another computer |
 
 An option this version does not know (one of a newer version) is skipped with a warning in the
@@ -496,7 +496,7 @@ on the next pool of the coin, and logs it (plus a HiveOS message).
 
 The installation URL above never changes. hiveswitch then updates itself:
 
-- when the miner starts and once a day, it asks GitHub for the latest release of
+- when the miner starts and once a day (or at the interval of `option auto_update=6h`), it asks GitHub for the latest release of
   `Niko-F/hiveswitch` (pre-releases are ignored);
 - if it is newer, it downloads `hiveswitch-<version>.tar.gz`, checks its SHA-256
   against the one published by GitHub (`sha256 OK` in the log), replaces its own files

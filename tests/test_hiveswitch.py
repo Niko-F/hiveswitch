@@ -1209,6 +1209,26 @@ oc pearlhash core=180 core_lock=1860,1875,1875,1875 mem_lock=810 pl=280
         self.assertEqual(coins["EPIC"]["urls"], ["stratum+tcp://epic.pool.com:4000", "stratum+tcp://b:1"])
         self.assertEqual(coins["EPIC"]["oc"], {"core_lock": "1500", "mem_offset": "1000 900"})
 
+
+    def test_auto_update_interval(self):
+        self.assertEqual(hs.update_interval(None), 24 * 3600)
+        self.assertEqual(hs.update_interval("on"), 24 * 3600)
+        self.assertEqual(hs.update_interval(True), 24 * 3600)
+        self.assertEqual(hs.update_interval("off"), 0)
+        self.assertEqual(hs.update_interval(False), 0)
+        self.assertEqual(hs.update_interval("6h"), 6 * 3600)
+        self.assertEqual(hs.update_interval("1,5h"), 5400)
+        self.assertEqual(hs.update_interval("2d"), 2 * 86400)
+        for bad in ("30m", "0.5h", "weekly", "6"):
+            with self.assertRaises(hs.HiveSwitchError):
+                hs.update_interval(bad)
+        self.assertEqual(hs.parse_extra("option auto_update=12h")["auto_update"], "12h")
+        self.assertIs(hs.parse_extra("option auto_update=on")["auto_update"], True)
+        with self.assertRaises(hs.HiveSwitchError):
+            hs.parse_extra("option auto_update=30m")
+        self.assertEqual(hs.fmt_interval(24 * 3600), "daily")
+        self.assertEqual(hs.fmt_interval(6 * 3600), "every 6 h")
+        self.assertEqual(hs.fmt_interval(2 * 86400), "every 2 days")
     def test_oc_on_coin_line(self):
         coins = self.coins("kryptex wallet=krxABC coins=RVN fee=1; coin RVN core=100 mem=2000,1900 pl=300")
         self.assertEqual(coins["RVN"]["oc"], {"core_offset": "100", "mem_offset": "2000 1900", "pl": "300"})

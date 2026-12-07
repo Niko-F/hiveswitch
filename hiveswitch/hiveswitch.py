@@ -31,7 +31,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-VERSION = "1.1.9"
+VERSION = "1.1.10"
 USER_AGENT = "hiveswitch/" + VERSION
 WTM_COINS_URL = "https://whattomine.com/coins.json"
 # BTC price in USD, to show profits in $/day (first answering source wins)
@@ -1024,7 +1024,11 @@ def parse_simple_config(text):
                     continue
                 section, name = OPTION_KEYS[k]
                 if section == "auto_update":
-                    out["auto_update"] = to_bool(v)
+                    try:
+                        sec = update_interval(v)
+                    except HiveSwitchError as e:
+                        fail(str(e))
+                    out["auto_update"] = v if sec not in (0, UPDATE_CHECK_SEC) else sec > 0
                 elif section == "verthash_dat":
                     out["verthash_dat"] = v
                 elif section == "display":
@@ -1372,7 +1376,31 @@ def download_file(url, path, sha256=None):
 # --------------------------------------------------------------------------- #
 
 UPDATE_REPO = "Niko-F/hiveswitch"
-UPDATE_CHECK_SEC = 24 * 3600
+UPDATE_CHECK_SEC = 24 * 3600     # default: once a day (and at every start)
+UPDATE_CHECK_MIN_SEC = 3600      # auto_update=1h at most often (GitHub API: 60 requests/h per IP)
+
+
+def update_interval(v):
+    """auto_update value (Extra config) -> seconds between update checks, 0 = off.
+    on / off, or an interval: 6h, 12h, 2d (at least 1h)."""
+    if v is None:
+        return UPDATE_CHECK_SEC
+    try:
+        return UPDATE_CHECK_SEC if to_bool(v) else 0
+    except ValueError:
+        pass
+    m = re.match(r"^\s*(\d+(?:[.,]\d+)?)\s*([hd])\s*$", str(v).lower())
+    if not m:
+        raise HiveSwitchError("auto_update=%r: on, off, or an interval such as 6h or 2d" % (v,))
+    sec = float(m.group(1).replace(",", ".")) * (3600 if m.group(2) == "h" else 86400)
+    if sec < UPDATE_CHECK_MIN_SEC:
+        raise HiveSwitchError("auto_update=%r: at least 1h" % (v,))
+    return sec
+
+
+def fmt_interval(sec):
+    return "daily" if sec == UPDATE_CHECK_SEC else "every %g %s" % (
+        (sec / 86400, "days") if sec % 86400 == 0 else (sec / 3600, "h"))
 
 
 def parse_version(text):
@@ -2948,7 +2976,8 @@ class Daemon(object):
         self.last_sample = 0
         self.crashes = []
         self.lock = threading.Lock()
-        self.auto_update = self.cfg["extra"].get("auto_update", True) is not False
+        self.update_every = update_interval(self.cfg["extra"].get("auto_update"))  # 0: off
+        self.auto_update = self.update_every > 0
         self.autotune = str(opts.get("autotune") or "off").lower()
         if self.autotune not in ("off", "on", "perf", "eco"):
             raise HiveSwitchError("autotune=%r: off or on (perf or eco to force the goal)" % self.autotune)
@@ -4900,8 +4929,10 @@ class Daemon(object):
             if sig:
                 signal.signal(sig, self.stop)
         if self.auto_update:
-            log.info("auto-update: on (checks github.com/%s daily; set \"auto_update\": false to disable)",
-                     UPDATE_REPO)
+            log.info("auto-update: on (checks github.com/%s %s; option auto_update=off to disable, "
+                     "auto_update=6h to change how often)", UPDATE_REPO, fmt_interval(self.update_every))
+        else:
+            log.info("auto-update: off")
         if self.maybe_update(time.time()):
             self.restart_after = True
             return
@@ -4947,7 +4978,7 @@ class Daemon(object):
                 if now - self.last_sample >= self.SAMPLE_SEC:
                     self.last_sample = now
                     self.sample()
-                if now - self.last_update_check >= UPDATE_CHECK_SEC and self.maybe_update(now):
+                if now - self.last_update_check >= self.update_every and self.maybe_update(now):
                     self.restart_after = True
                     break
                 time.sleep(self.TICK_SEC)
