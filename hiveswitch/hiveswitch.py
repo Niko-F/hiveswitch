@@ -4759,7 +4759,7 @@ class Daemon(object):
         wa = max(len(r["algo"]) for r in rows)
         wc = max(len(",".join(r["coins"])) for r in rows)
         out = ["OC per algo (* = mining now). Sources: oc line = Extra config, tuned = automatic tuning, "
-               "flight sheet = HiveOS OC, stock = driver defaults", ""]
+               "flight sheet = HiveOS OC, stock = stock clocks with the flight sheet's power limit", ""]
         for r in rows:
             out.append("%s %-*s  %-*s  %-14s %s" % ("*" if r["mining"] else " ", wa, r["algo"], wc,
                                                   ",".join(r["coins"]), r["source"], r["oc"]))
