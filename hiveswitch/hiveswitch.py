@@ -31,7 +31,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-VERSION = "1.1.10"
+VERSION = "1.1.11"
 USER_AGENT = "hiveswitch/" + VERSION
 WTM_COINS_URL = "https://whattomine.com/coins.json"
 # BTC price in USD, to show profits in $/day (first answering source wins)
@@ -4678,6 +4678,8 @@ class Daemon(object):
         entry["heals"] = entry.get("heals", 0) + 1
         if entry["heals"] > self.TUNE_HEAL_MAX or not steps:
             del self.state["tuned_oc"][algo]
+            self.state.setdefault("tuned_dropped", {})[algo] = {"t": time.time(), "what": what,
+                                                               "coin": entry.get("coin")}
             log.error("GPU error with the tuned OC of %s (%s), %d times: tuned OC dropped, %s runs without OC "
                       "(an oc line in Extra config sets one)", algo, what, entry["heals"], algo)
             hive_message("danger", "hiveswitch: GPU errors with the tuned OC of %s (%s): tuned OC dropped, "
@@ -4691,6 +4693,8 @@ class Daemon(object):
                 vals[i] -= step * direction
             oc[field] = " ".join(map(str, vals))
             entry["oc"] = oc
+            entry["healed"] = (entry.get("healed") or [])[-9:] + [
+                {"t": time.time(), "gpus": bad, "field": field, "by": -step * direction, "what": what}]
             log.warning("GPU error with the tuned OC of %s (%s): %s one step back on GPU %s (%d/%d), miner "
                         "restarted", algo, what, field, ",".join(map(str, bad)), entry["heals"], self.TUNE_HEAL_MAX)
             hive_message("warning", "hiveswitch: GPU error with the tuned OC of %s (%s): %s one step back on GPU %s"
@@ -4702,6 +4706,78 @@ class Daemon(object):
         save_json(self.state_path, self.state)
         self.oc_current = None
         self.start(key, "GPU error with the tuned OC", record=False)
+
+    # -- OC table (hs --oc, /oc) ----------------------------------------- #
+    def oc_table(self):
+        """One row per algo of the coins (and per coin with its own oc line): where its OC comes from,
+        the values, the automatic tuning and its step backs after GPU errors."""
+        tuned_all = self.state.get("tuned_oc") or {}
+        dropped = self.state.get("tuned_dropped") or {}
+        cur = self.child.coin if self.child and self.child.alive() else None
+        if cur and cur.get("key") == "DEVFEE":
+            cur = self.coins.get(getattr(self, "fee_user_key", None))
+        groups = collections.OrderedDict()
+        for key in sorted(self.coins, key=lambda k: ((self.coins[k].get("algo") or "").lower(), k)):
+            c = self.coins[key]
+            algo = (c.get("algo") or "").lower()
+            label, oc = self.oc_for(dict(c, key=key))
+            gid = (algo, key if label == key else "")
+            g = groups.setdefault(gid, {"algo": algo, "coins": [], "label": label, "oc": oc})
+            g["coins"].append(key)
+        rows = []
+        for (algo, own), g in groups.items():
+            label, oc = g["label"], g["oc"]
+            source = {"hive": "flight sheet", "stock": "stock", "tuned": "tuned"}.get(
+                label, "oc line (coin)" if own else "oc line")
+            if label == "hive":
+                oc = self.hive_oc()
+            values = ("driver defaults (no OC for %s)" % algo if label == "stock"
+                      else oc_label(oc) if oc else ("?" if label == "hive" else "none"))
+            row = {"algo": algo, "coins": g["coins"], "source": source, "oc": values,
+                   "mining": bool(cur and cur.get("key") in g["coins"])}
+            t = tuned_all.get(algo)
+            if t:
+                row["tuned"] = {"t": t.get("t"), "coin": t.get("coin"), "goal": t.get("goal"),
+                                "oc": oc_label(t.get("oc") or {}), "used": label == "tuned",
+                                "step_backs": t.get("heals", 0), "max": self.TUNE_HEAL_MAX,
+                                "last": (t.get("healed") or [None])[-1]}
+            if algo in dropped:
+                row["dropped"] = dropped[algo]
+            rows.append(row)
+        return rows
+
+    def oc_text(self):
+        when = lambda t: time.strftime("%Y-%m-%d %H:%M", time.localtime(t)) if t else "?"
+        rows = self.oc_table()
+        if not rows:
+            return "no coins\n"
+        wa = max(len(r["algo"]) for r in rows)
+        wc = max(len(",".join(r["coins"])) for r in rows)
+        out = ["OC per algo (* = mining now). Sources: oc line = Extra config, tuned = automatic tuning, "
+               "flight sheet = HiveOS OC, stock = driver defaults", ""]
+        for r in rows:
+            out.append("%s %-*s  %-*s  %-14s %s" % ("*" if r["mining"] else " ", wa, r["algo"], wc,
+                                                  ",".join(r["coins"]), r["source"], r["oc"]))
+            pad = " " * (wa + wc + 6)
+            t = r.get("tuned")
+            if t:
+                txt = "tuned %s on %s (%s)" % (when(t["t"]), t["coin"] or "?", t["goal"] or "manual")
+                if not t["used"]:
+                    txt += ", not used (an oc line wins): %s" % t["oc"]
+                if t["step_backs"]:
+                    last = t["last"] or {}
+                    txt += "; %d automatic step back(s) after GPU errors (at %d the tuned OC is dropped)" % (
+                        t["step_backs"], t["max"] + 1)
+                    if last:
+                        txt += ", last %s: %s %+d on GPU %s (%s)" % (
+                            when(last.get("t")), last.get("field"), last.get("by", 0),
+                            ",".join(map(str, last.get("gpus") or [])), last.get("what"))
+                out.append(pad + txt)
+            d = r.get("dropped")
+            if d and not t:
+                out.append(pad + "tuned OC dropped %s after repeated GPU errors (%s); not tuned again"
+                           % (when(d.get("t")), d.get("what")))
+        return "\n".join(out) + "\n"
 
     # -- self-update ------------------------------------------------------ #
     def maybe_update(self, now):
@@ -4862,9 +4938,13 @@ class Daemon(object):
                             body = daemon.tune_status()
                     except HiveSwitchError as e:
                         body = {"error": str(e)}
-                elif path.rstrip("/") in ("/profit", "/tune/report", "/history"):
+                elif path.rstrip("/") == "/oc" and "json" in query:
+                    body = daemon.oc_table()
+                elif path.rstrip("/") in ("/profit", "/tune/report", "/history", "/oc"):
                     p = path.rstrip("/")
-                    if p == "/history":
+                    if p == "/oc":
+                        text = daemon.oc_text()
+                    elif p == "/history":
                         coin = dict(kv.partition("=")[::2] for kv in query.split("&") if kv).get("coin")
                         text = daemon.history_text(coin)
                     else:
@@ -5065,6 +5145,8 @@ def main(argv=None):
     p.add_argument("--bench-status", action="store_true", help="measured hashrate and next benchmark of every coin")
     p.add_argument("--history", nargs="?", const="", metavar="COIN",
                    help="profitability history of COIN (default: the coin mined), from the running hiveswitch")
+    p.add_argument("--oc", action="store_true", help="the OC of every algo: its source (oc line, tuned, "
+                   "flight sheet), values per GPU, and the automatic step backs after GPU errors")
     args = p.parse_args(argv)
     if args.bench is not None:
         url = "http://127.0.0.1:%d/bench" % args.api_port + ("?coin=%s" % args.bench if args.bench else "")
@@ -5075,8 +5157,9 @@ def main(argv=None):
             return 1
         print(json.dumps(body, indent=2))
         return 1 if "error" in body else 0
-    if args.history is not None or args.bench_status:
+    if args.history is not None or args.bench_status or args.oc:
         url = ("http://127.0.0.1:%d/bench/status" % args.api_port if args.bench_status else
+               "http://127.0.0.1:%d/oc" % args.api_port if args.oc else
                "http://127.0.0.1:%d/history" % args.api_port + ("?coin=%s" % args.history if args.history else ""))
         try:
             with urllib.request.urlopen(url, timeout=10) as resp:

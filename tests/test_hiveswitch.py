@@ -1117,6 +1117,31 @@ class DaemonOverclock(unittest.TestCase):
         self.assertEqual(d.fee.s["slots"], 0)
         self.assertFalse(d.fee.due())
 
+    def test_oc_table(self):
+        d = self.d
+        d.coins["ETC"] = {"key": "ETC", "algo": "etchash", "urls": ["stratum+tcp://etc"], "miner": "srbminer"}
+        d.state["tuned_oc"] = {
+            "etchash": {"oc": {"core_lock": "1100", "mem_offset": "2200 2100", "pl": "280"}, "t": 1.7e9,
+                        "coin": "ETC", "goal": "perf", "heals": 1,
+                        "healed": [{"t": 1.7e9 + 3600, "gpus": [1], "field": "mem_offset", "by": -100,
+                                    "what": "Xid 79 on 22:00"}]},
+            "kawpow": {"oc": {"core_offset": "50"}, "t": 1.7e9, "coin": "RVN", "goal": "eco"}}
+        d.start("RVN", "test")
+        rows = {r["algo"]: r for r in d.oc_table()}
+        self.assertEqual(rows["kawpow"]["source"], "oc line")  # the oc line wins over the tuned OC
+        self.assertEqual(rows["kawpow"]["oc"], "core_offset 100, mem_offset 2000, pl 300")
+        self.assertFalse(rows["kawpow"]["tuned"]["used"])
+        self.assertTrue(rows["kawpow"]["mining"])
+        self.assertEqual(rows["etchash"]["source"], "tuned")
+        self.assertEqual(rows["etchash"]["oc"], "core_lock 1100, mem_offset 2200 2100, pl 280")
+        self.assertEqual(rows["pearlhash"]["source"], "flight sheet")
+        self.assertEqual(rows["pearlhash"]["coins"], ["PRL"])
+        text = d.oc_text()
+        self.assertIn("* kawpow", text)
+        self.assertIn("not used (an oc line wins): core_offset 50", text)
+        self.assertIn("1 automatic step back(s)", text)
+        self.assertIn("mem_offset -100 on GPU 1 (Xid 79 on 22:00)", text)
+
     def test_extra_oc_put_back_when_hiveos_applies_its_own(self):
         d = self.d
         d.start("RVN", "test")
@@ -2647,8 +2672,12 @@ class TuneDaemon(unittest.TestCase):
             entry = d.state.get("tuned_oc", {}).get("etchash")
             if n <= d.TUNE_HEAL_MAX:  # the last raise (memory) one step back, on GPU1 only
                 self.assertEqual(entry["oc"]["mem_offset"], "2200 %d" % (2200 - 100 * n))
+                last = entry["healed"][-1]
+                self.assertEqual((last["field"], last["gpus"], last["by"]), ("mem_offset", [1], -100))
                 self.assertEqual(d.hashrate("ETC"), 4e8)  # measure kept for the new OC
         self.assertIsNone(entry)  # the 4th error: tuned OC dropped
+        self.assertEqual(d.state["tuned_dropped"]["etchash"]["what"], "Xid 79 on 22:00")
+        self.assertIn("tuned OC dropped", d.oc_text())
         self.assertEqual(len(d.starts), 4)
         self.assertTrue(any("tuned OC dropped" in m for m in self.msgs))
 
