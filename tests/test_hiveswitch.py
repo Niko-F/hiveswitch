@@ -1136,6 +1136,9 @@ class DaemonOverclock(unittest.TestCase):
         self.assertEqual(rows["etchash"]["oc"], "core_lock 1100, mem_offset 2200 2100, pl 280")
         self.assertEqual(rows["pearlhash"]["source"], "flight sheet")
         self.assertEqual(rows["pearlhash"]["coins"], ["PRL"])
+        d.coins["NEXA"] = {"key": "NEXA", "algo": "nexapow", "urls": ["stratum+tcp://nexa"], "miner": "srbminer"}
+        nexa = {r["algo"]: r for r in d.oc_table()}["nexapow"]
+        self.assertEqual((nexa["source"], nexa["oc"]), ("stock", "stock clocks, pl 280 (flight sheet)"))
         text = d.oc_text()
         self.assertIn("* kawpow", text)
         self.assertIn("not used (an oc line wins): core_offset 50", text)

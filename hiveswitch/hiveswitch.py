@@ -4729,10 +4729,15 @@ class Daemon(object):
             label, oc = g["label"], g["oc"]
             source = {"hive": "flight sheet", "stock": "stock", "tuned": "tuned"}.get(
                 label, "oc line (coin)" if own else "oc line")
-            if label == "hive":
-                oc = self.hive_oc()
-            values = ("driver defaults (no OC for %s)" % algo if label == "stock"
-                      else oc_label(oc) if oc else ("?" if label == "hive" else "none"))
+            if label in ("hive", "stock"):
+                hive = self.hive_oc()
+                oc = hive if label == "hive" else None
+            if label == "stock":  # as set_oc: stock clocks with the flight sheet's power limit
+                pl = (hive or {}).get("pl", "0")
+                values = ("stock clocks, pl %s (flight sheet)" % pl if pl != "0" else
+                          "flight sheet OC: %s" % oc_label(hive) if hive else "stock clocks")
+            else:
+                values = oc_label(oc) if oc else ("?" if label == "hive" else "none")
             row = {"algo": algo, "coins": g["coins"], "source": source, "oc": values,
                    "mining": bool(cur and cur.get("key") in g["coins"])}
             t = tuned_all.get(algo)
@@ -4995,7 +5000,9 @@ class Daemon(object):
         for key, c in self.coins.items():
             log.info("coin %s: %s via %s, user %s", key, c["algo"], c["url"], c["user"])
         for algo, oc in sorted(self.oc_by_algo.items()):
-            log.info("OC for %s: %s (other algos: HiveOS OC)", algo, oc_label(oc) or "driver defaults")
+            log.info("OC for %s: %s", algo, oc_label(oc) or "driver defaults")
+        log.info("other algos: the flight sheet's OC on its own algo, the tuned OC if any, else stock clocks "
+                 "with the flight sheet's power limit (hs --oc shows them all)")
         for key, c in self.coins.items():
             if len(c["urls"]) > 1:
                 log.info("%s pools: %s (backups used if the first one fails)", key, ", ".join(c["urls"]))
