@@ -31,7 +31,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-VERSION = "1.1.11"
+VERSION = "1.1.12"
 USER_AGENT = "hiveswitch/" + VERSION
 WTM_COINS_URL = "https://whattomine.com/coins.json"
 # BTC price in USD, to show profits in $/day (first answering source wins)
@@ -4333,11 +4333,10 @@ class Daemon(object):
                      "measure_sec": req.get("minutes", self.TUNE_MEASURE_SEC // 60) * 60,
                      "validate_sec": req.get("validate", self.TUNE_VALIDATE_SEC // 60) * 60}
         log.info("OC tune %s (%s): %s, pl %s W fixed; about %d min per step, then a "
-                 "%d min validation. Stop it with: curl -s 127.0.0.1:%d/tune?stop=1", key, job.get("algo"),
+                 "%d min validation. Stop it with: hs --tune-stop", key, job.get("algo"),
                  "automatic" if req["what"] == "auto" else "%s from %s, step %d" % (
                      tuner.field, " ".join(map(str, tuner.start)), tuner.step), req["pl"],
-                 (self.TUNE_SETTLE_SEC + self.tune["measure_sec"]) // 60, self.tune["validate_sec"] // 60,
-                 self.api_port)
+                 (self.TUNE_SETTLE_SEC + self.tune["measure_sec"]) // 60, self.tune["validate_sec"] // 60)
         if req["what"] == "auto":
             log.info("OC tune %s: automatic (%s): first a probe of what the algo needs (3 steps), then "
                      "the clocks that matter, then a validation", key, req.get("goal") or "perf")
@@ -4938,7 +4937,7 @@ class Daemon(object):
                                                                 q.get("step"), q.get("minutes"), q.get("validate"),
                                                                 q.get("keep"), q.get("goal") or "auto",
                                                                 q.get("start") or "oc"),
-                                    "follow": "tail -f /var/log/miner/custom/hiveswitch.log | grep 'OC tune'"}
+                                    "follow": "hs --log | grep 'OC tune'"}
                         else:
                             body = daemon.tune_status()
                     except HiveSwitchError as e:
@@ -5121,40 +5120,75 @@ def tune_cli(args):
     return 1 if "error" in body else 0
 
 
+LOG_FILE = "/var/log/miner/custom/hiveswitch.log"  # written by h-run.sh (CUSTOM_LOG_BASENAME.log)
+
+
 def main(argv=None):
-    p = argparse.ArgumentParser(prog="hiveswitch")
-    p.add_argument("--config")
-    p.add_argument("--api-port", type=int, default=40210)
-    p.add_argument("--rank", action="store_true", help="print profitability ranking and exit")
-    p.add_argument("--tune", metavar="COIN", help="tune the OC of COIN's algo on the running hiveswitch "
-                   "(needs --pl); prints the oc line to put in Extra config at the end")
-    p.add_argument("--pl", type=int, help="power limit in W for --tune, never exceeded")
-    p.add_argument("--what", choices=("auto", "core", "mem"), default="core",
+    argv = sys.argv[1:] if argv is None else argv
+    p = argparse.ArgumentParser(prog="hs", usage="hs OPTION (hs alone: this help)",
+                                description="hiveswitch: profit-switching miner for HiveOS. The miner itself "
+                                "runs from HiveOS; these options talk to it.")
+    g = p.add_argument_group("see what it does")
+    g.add_argument("--profit", action="store_true", help="the profit ranking of your coins and the day "
+                   "averages of the coin mined")
+    g.add_argument("--log", nargs="?", const=50, type=int, metavar="LINES",
+                   help="follow the log live (Ctrl+C to quit), starting with its last LINES lines (default 50)")
+    g.add_argument("--history", nargs="?", const="", metavar="COIN",
+                   help="profitability history of COIN (default: the coin mined)")
+    g.add_argument("--oc", action="store_true", help="the OC of every algo: its source (oc line, tuned, "
+                   "flight sheet, stock), values per GPU, and the automatic step backs after GPU errors")
+    g.add_argument("--status", action="store_true", help="full state (JSON): coin mined, measured hashrates, "
+                   "switch history, pools in use, fee")
+    g.add_argument("--hiveos", action="store_true", help="the stats sent to HiveOS (JSON)")
+    g.add_argument("--rank", action="store_true", help="the ranking computed once, from the current config")
+    g = p.add_argument_group("benchmarks")
+    g.add_argument("--bench", nargs="?", const="", metavar="COIN",
+                   help="benchmark COIN now (about 5 min, on your pool), or every coin without COIN")
+    g.add_argument("--bench-status", action="store_true", help="measured hashrate and next benchmark of every coin")
+    g = p.add_argument_group("OC tuning")
+    g.add_argument("--tune", metavar="COIN", help="tune the OC of COIN's algo (needs --pl, except with "
+                   "--what auto)")
+    g.add_argument("--tune-status", action="store_true", help="show the running or last OC tuning")
+    g.add_argument("--tune-stop", action="store_true", help="stop the running OC tuning")
+    g.add_argument("--pl", type=int, help="power limit in W for --tune, never exceeded")
+    g.add_argument("--what", choices=("auto", "core", "mem"), default="core",
                    help="clock to tune (default core); auto: finds what the algo needs and tunes it, the "
                         "result is used at once when Extra config has no oc line for the algo")
-    p.add_argument("--goal", choices=("auto", "perf", "eco"), default="auto",
+    g.add_argument("--goal", choices=("auto", "perf", "eco"), default="auto",
                    help="with --what auto: auto (default: profit after electricity when option power_cost "
                         "is set, else the most hashrate), perf (most hashrate) or eco (profit after "
                         "electricity, or hashrate per watt)")
-    p.add_argument("--from", dest="start", choices=("oc", "stock"), default="oc",
+    g.add_argument("--from", dest="start", choices=("oc", "stock"), default="oc",
                    help="--tune starts from the OC the coin uses now (oc, default) or from the stock clocks "
                         "(stock: no offset, no lock; the power limit of --pl, else the GPUs' default one)")
-    p.add_argument("--step", type=int, help="MHz per step for --tune (default 15 on the core, 25 on a "
+    g.add_argument("--step", type=int, help="MHz per step for --tune (default 15 on the core, 25 on a "
                    "memory lock, 100 on a memory offset)")
-    p.add_argument("--minutes", type=int, help="measure time per step for --tune (default 3, plus 1 to settle)")
-    p.add_argument("--validate", type=int, help="minutes of the final validation run for --tune (default 30)")
-    p.add_argument("--keep", metavar="GPUS", help="GPU indexes left at their starting value during --tune, "
+    g.add_argument("--minutes", type=int, help="measure time per step for --tune (default 3, plus 1 to settle)")
+    g.add_argument("--validate", type=int, help="minutes of the final validation run for --tune (default 30)")
+    g.add_argument("--keep", metavar="GPUS", help="GPU indexes left at their starting value during --tune, "
                    "e.g. 0 or 0,2")
-    p.add_argument("--tune-status", action="store_true", help="show the running or last OC tuning")
-    p.add_argument("--tune-stop", action="store_true", help="stop the running OC tuning")
-    p.add_argument("--bench", nargs="?", const="", metavar="COIN",
-                   help="benchmark COIN now (about 5 min, on your pool), or every coin without COIN")
-    p.add_argument("--bench-status", action="store_true", help="measured hashrate and next benchmark of every coin")
-    p.add_argument("--history", nargs="?", const="", metavar="COIN",
-                   help="profitability history of COIN (default: the coin mined), from the running hiveswitch")
-    p.add_argument("--oc", action="store_true", help="the OC of every algo: its source (oc line, tuned, "
-                   "flight sheet), values per GPU, and the automatic step backs after GPU errors")
+    g = p.add_argument_group("advanced")
+    g.add_argument("--config", help="config file (default for --rank: the installed one)")
+    g.add_argument("--api-port", type=int, default=40210, help="local API port (default 40210)")
+    if not argv:
+        p.print_help()
+        return 0
     args = p.parse_args(argv)
+    if args.log is not None:
+        if not os.path.exists(LOG_FILE):
+            print("no log at %s yet; is the miner running?" % LOG_FILE)
+            return 1
+        os.execvp("tail", ["tail", "-n", str(max(0, args.log)), "-f", LOG_FILE])
+        return 0  # not reached: tail replaces this process
+    if args.status or args.hiveos:
+        url = "http://127.0.0.1:%d/%s" % (args.api_port, "status" if args.status else "hiveos")
+        try:
+            body = http_get_json(url, timeout=10)
+        except Exception as e:
+            print("hiveswitch is not answering on %s (%s); is the miner running?" % (url, e))
+            return 1
+        print(json.dumps(body, indent=2))
+        return 0
     if args.bench is not None:
         url = "http://127.0.0.1:%d/bench" % args.api_port + ("?coin=%s" % args.bench if args.bench else "")
         try:
@@ -5164,8 +5198,9 @@ def main(argv=None):
             return 1
         print(json.dumps(body, indent=2))
         return 1 if "error" in body else 0
-    if args.history is not None or args.bench_status or args.oc:
+    if args.history is not None or args.bench_status or args.oc or args.profit:
         url = ("http://127.0.0.1:%d/bench/status" % args.api_port if args.bench_status else
+               "http://127.0.0.1:%d/profit" % args.api_port if args.profit else
                "http://127.0.0.1:%d/oc" % args.api_port if args.oc else
                "http://127.0.0.1:%d/history" % args.api_port + ("?coin=%s" % args.history if args.history else ""))
         try:
@@ -5177,6 +5212,8 @@ def main(argv=None):
             return 1
     if args.tune or args.tune_status or args.tune_stop:
         return tune_cli(args)
+    if not args.config and args.rank:
+        args.config = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
     if not args.config:
         p.error("--config is required")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s hiveswitch %(levelname)s %(message)s",

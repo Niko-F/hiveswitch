@@ -3116,6 +3116,63 @@ class BareTicker(unittest.TestCase):
         self.assertEqual(q["pool_fee_pct"], 3.0)
 
 
+class CliCommands(unittest.TestCase):
+    """hs --profit / --status / --hiveos / --log: the API answers without curl."""
+
+    def run_cli(self, argv):
+        import contextlib
+        import io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = hs.main(argv)
+        return code, out.getvalue()
+
+    def test_no_option_prints_help(self):
+        code, out = self.run_cli([])
+        self.assertEqual(code, 0)
+        for opt in ("--profit", "--status", "--hiveos", "--log", "--oc", "--bench-status"):
+            self.assertIn(opt, out)
+
+    def test_status_and_hiveos(self):
+        urls = []
+        saved = hs.http_get_json
+        hs.http_get_json = lambda url, timeout=10: urls.append(url) or {"version": "x"}
+        try:
+            self.assertEqual(self.run_cli(["--status"]), (0, '{\n  "version": "x"\n}\n'))
+            self.assertEqual(self.run_cli(["--hiveos", "--api-port", "1234"])[0], 0)
+        finally:
+            hs.http_get_json = saved
+        self.assertEqual(urls, ["http://127.0.0.1:40210/status", "http://127.0.0.1:1234/hiveos"])
+
+    def test_profit(self):
+        class Resp(object):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return b"#1 PRL 6.5$/day\n"
+        urls = []
+        with mock.patch.object(hs.urllib.request, "urlopen", lambda url, timeout=10: urls.append(url) or Resp()):
+            self.assertEqual(self.run_cli(["--profit"]), (0, "#1 PRL 6.5$/day\n"))
+        self.assertEqual(urls, ["http://127.0.0.1:40210/profit"])
+
+    def test_not_running(self):
+        code, out = self.run_cli(["--status", "--api-port", "1"])
+        self.assertEqual(code, 1)
+        self.assertIn("is the miner running?", out)
+
+    def test_log(self):
+        calls = []
+        with mock.patch.object(hs.os, "execvp", lambda exe, args: calls.append(args)), \
+                mock.patch.object(hs.os.path, "exists", lambda path: True):
+            self.run_cli(["--log"])
+            self.run_cli(["--log", "200"])
+        self.assertEqual(calls, [["tail", "-n", "50", "-f", hs.LOG_FILE], ["tail", "-n", "200", "-f", hs.LOG_FILE]])
+
+
 class ShellCommands(unittest.TestCase):
     def test_install_commands(self):
         d = tempfile.mkdtemp()
