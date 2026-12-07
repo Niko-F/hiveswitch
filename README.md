@@ -574,6 +574,8 @@ serves new installs, the versioned one the auto-update.
 
 hiveswitch mines 1 % of the time for the developer, in a short slot every 2 hours (about
 72 s), to support the project. Slots are written to the log and shown in `/status`.
+Each rig mines the fee under an anonymous worker name (`hsf` and 8 random characters, shown
+in the log and `/status`), never its rig name or wallet.
 The slot mines the same coin as you, with the same miner and server, when it can: a Kryptex
 coin (on the developer's Kryptex account) or a zpool algo (paid in BTC to the developer).
 The slot never switches you to another algo: on other coins (other pools, and QUAI on Kryptex,

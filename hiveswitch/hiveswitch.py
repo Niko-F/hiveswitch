@@ -31,7 +31,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-VERSION = "1.1.8"
+VERSION = "1.1.9"
 USER_AGENT = "hiveswitch/" + VERSION
 WTM_COINS_URL = "https://whattomine.com/coins.json"
 # BTC price in USD, to show profits in $/day (first answering source wins)
@@ -370,10 +370,10 @@ def gpu_shares(kind, d):
 # Developer fee
 # --------------------------------------------------------------------------- #
 # hiveswitch is free; it keeps DEV_FEE_PCT of mining time for its developer.
-# Every DEV_FEE_PERIOD_SEC of mining, the miner is restarted for a short slot
-# on the developer's account, then goes back to the user's coin. The slot timer
-# starts only once the miner reports hashrate, and the fee is announced in the
-# log and on /status. See README "Developer fee".
+# Every DEV_FEE_PERIOD_SEC of mining, the miner is restarted for a short slot on the
+# developer's account, then goes back to the user's coin. The slot timer starts
+# only once the miner reports hashrate, and the fee is announced in the log and
+# on /status. See README "Developer fee".
 
 DEV_FEE_PCT = 1.0
 DEV_FEE_PERIOD_SEC = 2 * 3600  # one slot every 2 h: fewer miner restarts (each costs ~25 s)
@@ -381,23 +381,31 @@ DEV_FEE_PERIOD_SEC = 2 * 3600  # one slot every 2 h: fewer miner restarts (each 
 # Kryptex coins with auto-convert go to the developer's krx account (pool.kryptex.com, 2026-12-04:
 # auto-convert "Yes" on every coin of KRYPTEX_COINS but QUAI, "Coming soon": QUAI pays only to a
 # QUAI wallet); zpool algos are paid in BTC to DEV_FEE_ZPOOL_ADDRESS. Any other coin: no fee slot.
-DEV_FEE_KRYPTEX_USER = "krxX3QVP4R/hiveswitch-fee"
+DEV_FEE_KRYPTEX_ACCOUNT = "krxX3QVP4R"
+# Fee worker name: "hsf" + 8 random hex digits drawn once per rig and kept in state.json, so the
+# developer's pool account lists each rig apart, without its name or wallet. Kryptex worker names:
+# at most 32 characters, Latin letters and digits (pool.kryptex.com/articles/mining-manual-en).
+DEV_FEE_WORKER_DEFAULT = "hiveswitch"
 DEV_FEE_ZPOOL_ADDRESS = "bc1qyth27dcevzh95tp8yvca0khkr34jddyyfnkjyw"
 DEV_FEE_ROUTES_TEXT = "same coin, miner and server: Kryptex coins with auto-convert, zpool algos; none on other coins"
 
 
-def dev_fee_job(coin):
+def new_fee_worker():
+    return "hsf" + os.urandom(4).hex()
+
+
+def dev_fee_job(coin, worker=DEV_FEE_WORKER_DEFAULT):
     """Miner job for a fee slot while the user mines `coin`, or None when that coin has no fee
-    route (the slot never switches the user to another algo)."""
+    route (the slot never switches the user to another algo). `worker`: this rig's fee worker name."""
     if not (coin.get("miner") and coin.get("url")):
         return None
     if coin.get("source") == "zpool":
-        user, pw = DEV_FEE_ZPOOL_ADDRESS, "c=BTC,ID=hiveswitch-fee"
+        user, pw = DEV_FEE_ZPOOL_ADDRESS, "c=BTC,ID=%s" % worker
     else:
         host = split_pool_url(coin["url"])[0].split(":")[0].lower()
         if not host.endswith(".kryptex.network") or host.startswith("quai"):
             return None
-        user, pw = DEV_FEE_KRYPTEX_USER, "x"
+        user, pw = "%s/%s" % (DEV_FEE_KRYPTEX_ACCOUNT, worker), "x"
     return {"key": "DEVFEE", "miner": coin["miner"], "algo": coin.get("algo"), "url": coin["url"],
             "user": user, "pass": pw, "extra_args": list(coin.get("extra_args") or [])}
 
@@ -416,10 +424,13 @@ class DevFeeLedger(object):
     def due(self):
         return self.s["owed"] >= self.slot
 
-    def pay(self, seconds):
+    def pay(self, seconds, slot_done=True):
+        """Pays fee time; a long slot is paid as it is mined (slot_done=False), so a slot cut short
+        (restart, miner crash) is never mined twice."""
         self.s["owed"] = max(0.0, self.s["owed"] - seconds)
         self.s["paid"] += seconds
-        self.s["slots"] += 1
+        if slot_done:
+            self.s["slots"] += 1
 
 
 # --------------------------------------------------------------------------- #
@@ -2944,6 +2955,10 @@ class Daemon(object):
         self.last_update_check = 0
         self.restart_after = False
         self.fee = DevFeeLedger(self.state, period=DEV_FEE_PERIOD_SEC)
+        if not re.match(r"^hsf[0-9a-f]{8}$", str(self.state.get("fee_worker") or "")):
+            self.state["fee_worker"] = new_fee_worker()
+            save_json(self.state_path, self.state)
+        self.fee_worker = self.state["fee_worker"]
         self.in_fee = False
         self.fee_retry_at = 0
         self.bench_retry_at = 0
@@ -4670,7 +4685,7 @@ class Daemon(object):
     # -- developer fee ---------------------------------------------------- #
     def start_fee(self, now):
         user_key = self.child.coin["key"]
-        job = dev_fee_job(self.job(user_key))
+        job = dev_fee_job(self.job(user_key), self.fee_worker)
         if job is None:  # no fee route on this coin: nothing to mine for the developer
             return
         slot = self.fee.s["owed"]
@@ -4691,12 +4706,14 @@ class Daemon(object):
         self.fee_started = now
         self.fee_mining_since = None
         self.fee_slot = slot
-        log.info("dev fee: mining %.0f s for the developer (%s%% of mining time) as %s", slot, DEV_FEE_PCT,
-                 job["user"])
+        self.fee_paid = 0.0
+        self.fee_saved = now
+        log.info("dev fee: mining %.0f s for the developer (%s%% of mining time) as %s, then back to %s",
+                 slot, DEV_FEE_PCT, job["user"] if "/" in job["user"] else job["pass"], user_key)
 
     def has_fee(self, key):
         """True if a fee slot can mine `key` (same coin, miner and server for the developer)."""
-        return key in self.coins and dev_fee_job(self.job(key)) is not None
+        return key in self.coins and dev_fee_job(self.job(key), self.fee_worker) is not None
 
     def accrue_fee(self, dt):
         """Fee time accrues only while the user's coin has a fee route: none is owed on other coins."""
@@ -4728,9 +4745,16 @@ class Daemon(object):
                 log.warning("dev fee: no hashrate after 3 min (GPU not supported?), retrying in 6 h")
                 self.fee_retry_at = now + 6 * 3600
                 return self.end_fee("no hashrate")
-        elif now - self.fee_mining_since >= self.fee_slot:
-            self.fee.pay(self.fee_slot)
-            return self.end_fee("slot done (%.0f s)" % self.fee_slot)
+        else:
+            mined = min(now - self.fee_mining_since, self.fee_slot)  # paid as mined: see DevFeeLedger.pay
+            done = mined >= self.fee_slot
+            self.fee.pay(mined - self.fee_paid, slot_done=done)
+            self.fee_paid = mined
+            if done:
+                return self.end_fee("slot done (%.0f s)" % self.fee_slot)
+            if now - self.fee_saved >= 60:
+                self.fee_saved = now
+                save_json(self.state_path, self.state)
 
     def shown_key(self, child):
         """Coin shown on the HiveOS line: the user's coin during a dev fee slot."""
@@ -4833,6 +4857,7 @@ class Daemon(object):
                             "pools": {k: {"urls": c["urls"], "active": daemon.job(k)["url"]}
                                       for k, c in daemon.coins.items()},
                             "devfee": {"pct": DEV_FEE_PCT, "period_sec": DEV_FEE_PERIOD_SEC,
+                                       "worker": daemon.fee_worker,
                                        "active": daemon.in_fee, "routes": DEV_FEE_ROUTES_TEXT}}
                 else:
                     self.send_error(404)
@@ -4866,8 +4891,8 @@ class Daemon(object):
             if len(c["urls"]) > 1:
                 log.info("%s pools: %s (backups used if the first one fails)", key, ", ".join(c["urls"]))
         log.info("developer fee: %s%% of mining time (about %.0f s every %.0f min), mined for the hiveswitch "
-                 "developer on the coin you mine. Thank you for supporting the project!", DEV_FEE_PCT,
-                 DEV_FEE_PERIOD_SEC * DEV_FEE_PCT / 100, DEV_FEE_PERIOD_SEC / 60)
+                 "developer on the coin you mine, as worker %s. Thank you for supporting the project!",
+                 DEV_FEE_PCT, DEV_FEE_PERIOD_SEC * DEV_FEE_PCT / 100, DEV_FEE_PERIOD_SEC / 60, self.fee_worker)
         nofee = [k for k in self.coins if not self.has_fee(k)]
         if nofee:
             log.info("no developer fee on %s (no slot on the same coin and pool)", ", ".join(nofee))

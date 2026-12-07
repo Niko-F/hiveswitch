@@ -336,9 +336,10 @@ class DevFee(unittest.TestCase):
         self.assertGreater(hs.DevFeeLedger(st).s["owed"], 0)
 
     def test_route_same_region(self):
-        job = hs.dev_fee_job({"algo": "pearlhash", "miner": "krig", "url": "stratum+ssl://prl-us.kryptex.network:8048"})
+        job = hs.dev_fee_job({"algo": "pearlhash", "miner": "krig", "url": "stratum+ssl://prl-us.kryptex.network:8048"},
+                             "hsf0123abcd")
         self.assertEqual(job["url"], "stratum+ssl://prl-us.kryptex.network:8048")
-        self.assertTrue(job["user"].endswith("/hiveswitch-fee"))
+        self.assertEqual(job["user"], hs.DEV_FEE_KRYPTEX_ACCOUNT + "/hsf0123abcd")
         self.assertEqual(job["miner"], "krig")
 
     def test_no_route_no_other_algo(self):  # never another algo: no fee slot at all
@@ -348,7 +349,7 @@ class DevFee(unittest.TestCase):
         etc = dict(hs.kryptex_coin("ETC"), url="stratum+tcp://etc-eu.kryptex.network:7033", miner="srbminer")
         job = hs.dev_fee_job(etc)
         self.assertEqual((job["miner"], job["algo"], job["url"]), ("srbminer", "etchash", etc["url"]))
-        self.assertTrue(job["user"].startswith("krx") and job["user"].endswith("/hiveswitch-fee"))
+        self.assertTrue(job["user"].startswith("krx") and job["user"].endswith("/hiveswitch"))
         quai = dict(hs.kryptex_coin("QUAI"), url="stratum+tcp://quai-kawpow-eu.kryptex.network:7043")
         quai["miner"] = "rigel"
         self.assertIsNone(hs.dev_fee_job(quai))  # wallet only: no fee slot (never Pearl instead)
@@ -356,11 +357,33 @@ class DevFee(unittest.TestCase):
     def test_route_zpool(self):  # same zpool algo, miner and server, paid in BTC to the developer
         coin = hs.zpool_coins({"address": "RUserAddr", "currency": "RVN", "region": "eu"},
                               {"kawpow": {"port": 3638}}, "rig1")["ZP-KAWPOW"]
-        job = hs.dev_fee_job(coin)
+        job = hs.dev_fee_job(coin, "hsf0123abcd")
         self.assertEqual((job["miner"], job["algo"], job["url"]), (coin["miner"], "kawpow", coin["url"]))
         self.assertEqual(job["user"], hs.DEV_FEE_ZPOOL_ADDRESS)
-        self.assertEqual(job["pass"], "c=BTC,ID=hiveswitch-fee")
+        self.assertEqual(job["pass"], "c=BTC,ID=hsf0123abcd")
         self.assertNotIn("RUserAddr", (job["user"], job["pass"]))
+
+
+    def test_fee_worker_name(self):  # Kryptex: <= 32 characters, Latin letters and digits only
+        names = {hs.new_fee_worker() for _ in range(50)}
+        self.assertEqual(len(names), 50)
+        for n in names:
+            self.assertRegex(n, r"^hsf[0-9a-f]{8}$")
+
+    def test_slot_every_2_hours(self):
+        self.assertAlmostEqual(hs.DevFeeLedger({}).slot, 72.0)  # 1 % of 2 h
+
+    def test_partial_payments_count_one_slot(self):
+        st = {}
+        led = hs.DevFeeLedger(st, pct=1.0, period=3600)
+        led.accrue(3600 * 99)
+        owed = st["devfee"]["owed"]
+        led.pay(10.0, slot_done=False)
+        led.pay(20.0, slot_done=False)
+        self.assertAlmostEqual(st["devfee"]["owed"], owed - 30.0)
+        self.assertEqual(st["devfee"]["slots"], 0)
+        led.pay(5.0)
+        self.assertEqual(st["devfee"]["slots"], 1)
 
 
 class SelfUpdate(unittest.TestCase):
@@ -1067,6 +1090,32 @@ class DaemonOverclock(unittest.TestCase):
         d.coins["RVN"]["urls"] = ["stratum+tcp://rvn.kryptex.network:7031"]
         d.accrue_fee(3600)
         self.assertGreater(d.fee.s["owed"], owed)
+
+    def test_fee_worker_kept_and_slot_paid_as_mined(self):
+        d = self.d
+        w = d.fee_worker
+        self.assertRegex(w, r"^hsf[0-9a-f]{8}$")
+        self.assertEqual(hs.load_json(d.state_path, {}).get("fee_worker"), w)  # saved at once
+        self.assertEqual(hs.Daemon(os.path.join(self.tmp, "config.json"), 0).fee_worker, w)  # same rig, same name
+        d.start("PRL", "test")
+        d.fee.s["owed"] = 72.0
+        d.start_fee(FakeChild.now)
+        self.assertTrue(d.in_fee)
+        self.assertEqual(d.child.coin["user"], hs.DEV_FEE_KRYPTEX_ACCOUNT + "/" + w)
+        d.child.khs = 100.0
+        d.tick_fee(FakeChild.now)  # hashrate: slot timer starts
+        FakeChild.now += 50
+        d.fee_saved -= 60  # the state is saved every minute during a slot
+        d.tick_fee(FakeChild.now)
+        self.assertAlmostEqual(d.fee.s["owed"], 22.0)  # paid as mined
+        self.assertEqual(hs.load_json(d.state_path, {})["devfee"]["owed"], 22.0)  # and saved
+        d.child.alive = lambda: False  # cut short: the 50 s mined stay paid, no slot counted
+        FakeChild.now += 10
+        d.tick_fee(FakeChild.now)
+        self.assertFalse(d.in_fee)
+        self.assertAlmostEqual(d.fee.s["paid"], 50.0)
+        self.assertEqual(d.fee.s["slots"], 0)
+        self.assertFalse(d.fee.due())
 
     def test_extra_oc_put_back_when_hiveos_applies_its_own(self):
         d = self.d
