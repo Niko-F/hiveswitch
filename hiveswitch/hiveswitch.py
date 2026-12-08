@@ -3552,14 +3552,18 @@ class Daemon(object):
     def top_label(self, current=None):
         """Short profit note for the HiveOS miner line (kept short: a long line pushes the
         total hashrate out of view in the HiveOS app). ' 8.01$/d' when the current coin is the
-        most profitable, ' (top XEL 9.10$/d)' otherwise, ' measuring' while the coin mined is
-        measured again (new OC: not ranked for 30 min, and not left), '' if unknown."""
+        most profitable, ' (top XEL 9.10$/d)' otherwise, ' measuring 12/30' while the coin mined
+        is measured again (new OC or miner: not ranked for 30 min, and not left; samples taken of
+        the 30 needed, none in the 5 min after a start), '' if unknown."""
         r = self.ranking
         if not r or not r["revs"] or len(self.coins) < 2:
             return ""
         if (current in self.coins and current not in r["revs"]
                 and not (getattr(self, "bench", None) and self.bench["key"] == current)):
-            return " measuring"  # another coin would look like the top only because this one has no data
+            # another coin would look like the top only because this one has no data
+            m = (self.state.get("measured") or {}).get(current)
+            n = m.get("n", 0) if m and self.measure_ok(m, current) else 0
+            return " measuring %d/%d" % (min(n, self.MIN_SAMPLES), self.MIN_SAMPLES)
         key, btc = max(r["revs"].items(), key=lambda kv: kv[1])
         money = self.units.money(btc, r["btc_usd"], short=True) if r.get("btc_usd") or \
             self.units.unit not in FIATS else ""

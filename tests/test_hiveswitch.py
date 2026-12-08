@@ -2247,7 +2247,12 @@ class ProfitDisplay(unittest.TestCase):
         self.assertEqual(d.top_label("XEL"), " (top PRL 13.78$/d)")
         # coin mined but not ranked (measured again after an OC change): no false top
         d.coins["QUANTUS"] = {}
-        self.assertEqual(d.top_label("QUANTUS"), " measuring")
+        self.assertEqual(d.top_label("QUANTUS"), " measuring 0/30")
+        d.state = {"measured": {"QUANTUS": {"n": 12}}}
+        d.measure_ok = lambda m, key: True
+        self.assertEqual(d.top_label("QUANTUS"), " measuring 12/30")  # samples of the 30 needed
+        d.measure_ok = lambda m, key: False
+        self.assertEqual(d.top_label("QUANTUS"), " measuring 0/30")   # taken with another OC or miner
         d.bench = {"key": "QUANTUS"}
         self.assertEqual(d.top_label("QUANTUS"), " (top PRL 13.78$/d)")
         d.bench = None
