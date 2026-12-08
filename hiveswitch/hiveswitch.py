@@ -31,7 +31,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-VERSION = "1.1.14"
+VERSION = "1.1.15"
 USER_AGENT = "hiveswitch/" + VERSION
 WTM_COINS_URL = "https://whattomine.com/coins.json"
 # BTC price in USD, to show profits in $/day (first answering source wins)
@@ -918,6 +918,7 @@ def parse_simple_config(text):
         coin QUANTUS miner=forge fee=3                     options for one coin of a pool line
         option unit=eur notify_daily=08:00 threshold=5     general options
         oc kawpow,firopow core=100 mem=2000 pl=280         OC per algo (or per coin)
+        oc pearlhash miner=forge core=150 pl=300           OC of an algo with one miner only
     A line of another form (the syntax before 1.1.0) is skipped with a warning.
     """
     out = {"coins": {}, "oc": {}, "switch": {}}
@@ -1050,11 +1051,19 @@ def parse_simple_config(text):
         elif head == "oc":
             if len(pos) != 1:
                 fail("write 'oc ALGO core=.. mem=.. pl=..' (several algos: oc etchash,ethash ...)")
+            miner = kv.pop("miner", "").lower()
+            if miner and miner not in MINERS:
+                fail("oc ... miner=%s: unknown miner (known: %s)" % (miner, ", ".join(sorted(MINERS))))
             bad = [k for k in kv if k not in OC_KEYS]
             if bad:
                 fail("unknown oc option %r (known: %s)" % (bad[0], ", ".join(sorted(OC_KEYS))))
             oc = {OC_KEYS[k]: v.replace(",", " ") for k, v in kv.items()}
             for target in [t for t in pos[0].split(",") if t]:
+                if miner:  # this algo's OC with that miner only: 'oc pearlhash miner=forge ...'
+                    if target.lower() not in MINERS[miner]["algos"]:
+                        fail("oc %s miner=%s: %s does not mine %s (its algos: %s)" % (
+                            target, miner, miner, target, ", ".join(MINERS[miner]["algos"])))
+                    target = oc_key(target.lower(), miner)
                 oc_targets[target] = oc
         else:
             ignored.append(line)
@@ -1068,7 +1077,7 @@ def parse_simple_config(text):
             out["coins"][ticker].setdefault("oc", {}).update(oc)
     algos = {a for m in MINERS.values() for a in m["algos"]}
     for target, oc in oc_targets.items():
-        if target.lower() not in algos and target.upper() in out["coins"]:  # "oc quantus": the algo
+        if "@" not in target and target.lower() not in algos and target.upper() in out["coins"]:  # "oc quantus": the algo
             out["coins"][target.upper()]["oc"] = oc
         else:
             out["oc"][target.lower()] = oc
@@ -2936,12 +2945,21 @@ OC_LINE_NAMES = (("core_offset", "core"), ("core_lock", "core_lock"), ("mem_offs
                  ("mem_lock", "mem_lock"), ("pl", "pl"))
 
 
-def oc_line(algo, oc):
-    """OC dict -> Extra config line: 'oc pearlhash core=180 core_lock=1890,1875 mem_lock=810 pl=280'."""
+def oc_line(algo, oc, miner=None):
+    """OC dict -> Extra config line: 'oc pearlhash core=180 core_lock=1890,1875 mem_lock=810 pl=280',
+    'oc pearlhash miner=forge ...' when given a miner and another miner can mine the algo too."""
     norm = normalize_oc(oc)
     parts = ["%s=%s" % (short, ",".join(norm[name].split())) for name, short in OC_LINE_NAMES
              if norm[name] != "0"]
+    algo_l = (algo or "").lower()
+    if miner and sum(1 for m in MINERS.values() if algo_l in m["algos"]) > 1:
+        parts.insert(0, "miner=%s" % miner)
     return " ".join(["oc", algo] + parts)
+
+
+def oc_key(algo, miner=None):
+    """Key of an OC per algo, or per algo and miner: 'pearlhash', 'pearlhash@forge'."""
+    return "%s@%s" % (algo, miner) if miner else algo
 
 
 def median(values):
@@ -3256,15 +3274,39 @@ class Daemon(object):
         if job.get("oc"):
             return "%s" % job["key"], job["oc"]
         algo = (job.get("algo") or "").lower()
+        own = oc_key(algo, job.get("miner"))
+        if job.get("miner") and own in self.oc_by_algo:  # 'oc ALGO miner=..' wins over 'oc ALGO'
+            return own, self.oc_by_algo[own]
         if algo in self.oc_by_algo:
             return algo, self.oc_by_algo[algo]
-        tuned = (self.state.get("tuned_oc") or {}).get(algo) if isinstance(getattr(self, "state", None), dict) else None
+        tuned = self.tuned_entry(algo, job.get("miner"))[1]
         if tuned and tuned.get("oc"):
             return "tuned", tuned["oc"]  # automatic tuning (--what auto / autotune): no oc line for the algo
         fs_algo = ((self.cfg.get("flight_sheet") or {}).get("algo") or "").lower()
         if algo and fs_algo and algo != fs_algo:
             return "stock", {}
         return "hive", None
+
+    def forced_miner(self, key):
+        """The coin's miner when it is not the one hiveswitch picks for its algo and pool
+        (e.g. 'coin PRL miner=forge'), else None: an OC line found for it then says miner=."""
+        c = self.coins.get(key) or {}
+        miner, algo = c.get("miner"), (c.get("algo") or "").lower()
+        urls = c.get("urls") or [c.get("url") or ""]
+        try:
+            default = pick_miner(algo, urls[0])
+        except Exception:
+            default = None
+        return miner if miner and miner != default else None
+
+    def tuned_entry(self, algo, miner):
+        """(key, entry) of the tuned OC for an algo and miner: tuned with that miner
+        ('pearlhash@forge'), else one saved before 1.1.15 for the algo ('pearlhash'); (None, None)."""
+        tuned = (self.state.get("tuned_oc") or {}) if isinstance(getattr(self, "state", None), dict) else {}
+        for k in ([oc_key(algo, miner)] if miner else []) + [algo]:
+            if tuned.get(k):
+                return k, tuned[k]
+        return None, None
 
     def oc_sig(self, key):
         label, oc = self.oc_for(self.coins[key])
@@ -3301,7 +3343,9 @@ class Daemon(object):
 
     def set_oc(self, job):
         label, oc = self.oc_for(job)
-        if label == self.oc_current:
+        # same source AND same values: "tuned" is one label for every algo and miner
+        sig = json.dumps(normalize_oc(oc), sort_keys=True) if oc else None
+        if label == self.oc_current and sig == getattr(self, "oc_current_sig", None):
             return
         if oc is None or label == "stock":
             try:
@@ -3317,7 +3361,7 @@ class Daemon(object):
         else:
             label_txt = label
         apply_oc(oc, label_txt)
-        self.oc_current = label
+        self.oc_current, self.oc_current_sig = label, sig
 
     def launch(self, job):
         """Stop the running miner, set the OC for the job, start the job's miner."""
@@ -4677,15 +4721,21 @@ class Daemon(object):
             self.save_card_hints(t)
         if reason == "done" and t.get("what") == "auto":
             algo = (t["algo"] or "").lower()
+            miner = (self.coins.get(t["key"]) or {}).get("miner")
             final = normalize_oc(tu.final_oc())
-            line = oc_line(t["algo"], final)
+            line = oc_line(t["algo"], final, self.forced_miner(t["key"]))
             res["line"] = line
             res["summary"] = tu.summary()
-            if algo in self.oc_by_algo or t["key"] not in self.coins or self.coins[t["key"]].get("oc"):
+            label = self.oc_for(self.coins[t["key"]])[0] if t["key"] in self.coins else None
+            if label not in ("tuned", "hive", "stock"):
                 note = ("your Extra config has an oc line for %s: it is used, not this one. To use this one, "
-                        "put it in place of yours: %s" % (algo, line))
+                        "put it in Extra config%s: %s" % (
+                            algo, "" if " miner=" in line and label == algo else " in place of yours", line))
             else:
-                self.state.setdefault("tuned_oc", {})[algo] = {
+                tkey, _ = self.tuned_entry(algo, miner)
+                if tkey == algo and miner:
+                    del self.state["tuned_oc"][algo]  # saved before 1.1.15: now this miner's
+                self.state.setdefault("tuned_oc", {})[oc_key(algo, miner)] = {
                     "oc": final, "goal": t.get("goal"), "t": now, "coin": t["key"],
                     "steps": [list(x) for x in getattr(tu, "history", [])]}
                 note = ("used from now on for %s (no oc line for it in Extra config; an oc line would win): %s"
@@ -4695,7 +4745,7 @@ class Daemon(object):
                      t["key"], t.get("goal"), res["minutes"], "\n  ".join(tu.summary()), note)
             hive_message("success", "hiveswitch: OC tuning of %s done, %s" % (t["key"], note))
         elif reason == "done":
-            line = oc_line(t["algo"], tu.final_oc())
+            line = oc_line(t["algo"], tu.final_oc(), self.forced_miner(t["key"]))
             res["line"] = line
             log.info("OC tune %s done in %d min:\n  %s\n  Put this line in Extra config (hiveswitch does "
                      "not change your config): %s\n  Full report: --tune-status", t["key"], res["minutes"],
@@ -4741,7 +4791,7 @@ class Daemon(object):
             return
         key = self.child.coin["key"]
         algo = (self.child.coin.get("algo") or "").lower()
-        entry = (self.state.get("tuned_oc") or {}).get(algo)
+        tkey, entry = self.tuned_entry(algo, self.child.coin.get("miner"))
         if key not in self.coins or not entry:
             return
         new = [x for x in gpu_xids() if x[0] > self.xid_mark]
@@ -4757,8 +4807,8 @@ class Daemon(object):
         steps = entry.get("steps") or []
         entry["heals"] = entry.get("heals", 0) + 1
         if entry["heals"] > self.TUNE_HEAL_MAX or not steps:
-            del self.state["tuned_oc"][algo]
-            self.state.setdefault("tuned_dropped", {})[algo] = {"t": time.time(), "what": what,
+            del self.state["tuned_oc"][tkey]
+            self.state.setdefault("tuned_dropped", {})[tkey] = {"t": time.time(), "what": what,
                                                                "coin": entry.get("coin")}
             log.error("GPU error with the tuned OC of %s (%s), %d times: tuned OC dropped, %s runs without OC "
                       "(an oc line in Extra config sets one)", algo, what, entry["heals"], algo)
@@ -4801,11 +4851,14 @@ class Daemon(object):
             c = self.coins[key]
             algo = (c.get("algo") or "").lower()
             label, oc = self.oc_for(dict(c, key=key))
-            gid = (algo, key if label == key else "")
+            gid = (algo, c.get("miner"), key if label == key else "")
             g = groups.setdefault(gid, {"algo": algo, "coins": [], "label": label, "oc": oc})
             g["coins"].append(key)
+        miners = collections.defaultdict(set)  # algo -> miners of its coins
+        for algo, miner, _ in groups:
+            miners[algo].add(miner)
         rows = []
-        for (algo, own), g in groups.items():
+        for (algo, miner, own), g in groups.items():
             label, oc = g["label"], g["oc"]
             source = {"hive": "flight sheet", "stock": "stock", "tuned": "tuned"}.get(
                 label, "oc line (coin)" if own else "oc line")
@@ -4818,16 +4871,18 @@ class Daemon(object):
                           "flight sheet OC: %s" % oc_label(hive) if hive else "stock clocks")
             else:
                 values = oc_label(oc) if oc else ("?" if label == "hive" else "none")
-            row = {"algo": algo, "coins": g["coins"], "source": source, "oc": values,
+            shown = "%s (%s)" % (algo, miner) if len(miners[algo]) > 1 or "@" in label else algo
+            row = {"algo": shown, "coins": g["coins"], "source": source, "oc": values,
                    "mining": bool(cur and cur.get("key") in g["coins"])}
-            t = tuned_all.get(algo)
+            tkey, t = self.tuned_entry(algo, miner)
             if t:
                 row["tuned"] = {"t": t.get("t"), "coin": t.get("coin"), "goal": t.get("goal"),
                                 "oc": oc_label(t.get("oc") or {}), "used": label == "tuned",
                                 "step_backs": t.get("heals", 0), "max": self.TUNE_HEAL_MAX,
                                 "last": (t.get("healed") or [None])[-1]}
-            if algo in dropped:
-                row["dropped"] = dropped[algo]
+            drop = dropped.get(oc_key(algo, miner)) or dropped.get(algo)
+            if drop:
+                row["dropped"] = drop
             rows.append(row)
         return rows
 

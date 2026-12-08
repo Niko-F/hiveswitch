@@ -273,6 +273,14 @@ form, or for one coin (`coin RVN core=100 mem=2000 pl=300`):
 oc kawpow core=100 mem=2000 pl=300
 ```
 
+Two miners can need different clocks for the same algo (power drawn, memory use). Add `miner=`
+for an OC used with that miner only; it wins over the line without `miner=`:
+
+```
+oc pearlhash core=180 core_lock=1860,1875 mem_lock=810 pl=300
+oc pearlhash miner=forge core=150 core_lock=1875 mem_lock=810 pl=300
+```
+
 Fields: `core` (offset), `core_lock`, `mem` (offset), `mem_lock` (MHz), `pl` (W).
 As in HiveOS, a `core` value of 500 or more is a locked clock (`core=1100` = `core_lock=1100`),
 so the values of a HiveOS OC template can be copied as they are.
@@ -303,7 +311,7 @@ default power limit).
 ### Automatic OC tuning
 
 **Nothing to set but `option autotune=on`** (and `option power_cost` if you pay for
-electricity). hiveswitch then tunes, once per algo, the coins that earn at least 70 % of the
+electricity). hiveswitch then tunes, once per algo and miner, the coins that earn at least 70 % of the
 best one and run with no OC at all (no `oc` or `coin` line, no OC in the flight sheet for
 their algo), best first, on your pool. An algo with an OC of yours is never touched.
 
@@ -361,7 +369,9 @@ tunings stop two small steps below it. A tuning cut short (hiveswitch restarted,
 shows as interrupted in `hs --tune-status`, with the steps it had measured.
 
 An `oc` line in Extra config always wins over a tuned OC: the end message then gives the line to
-put in place of yours. A GPU or driver change forgets the tuned OCs and what was learned.
+put in place of yours. A tuned OC is kept per algo and miner; for a coin set to another miner than
+the usual one (`coin PRL miner=forge`) the line says it (`oc pearlhash miner=forge ...`): add it,
+your line for the other miner stays. A GPU or driver change forgets the tuned OCs and what was learned.
 `hs --tune-status` shows the profile found (`the algo needs the memory clock (core +0.2 %, memory
 +6.1 %)`) and each stage.
 

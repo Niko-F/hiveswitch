@@ -2037,6 +2037,45 @@ class AutoTune(unittest.TestCase):
         d.oc_by_algo["etchash"] = {"mem_offset": "1500"}  # an oc line wins
         self.assertEqual(d.oc_for(job)[0], "etchash")
 
+    def test_oc_per_miner(self):
+        e = hs.parse_extra("oc pearlhash core=180 pl=300; oc pearlhash miner=forge core=150 pl=290")
+        self.assertEqual(e["oc"], {"pearlhash": {"core_offset": "180", "pl": "300"},
+                                   "pearlhash@forge": {"core_offset": "150", "pl": "290"}})
+        for bad in ("oc pearlhash miner=nope pl=300", "oc kawpow miner=forge pl=300"):
+            with self.assertRaises(hs.HiveSwitchError):
+                hs.parse_extra(bad)
+        d = hs.Daemon.__new__(hs.Daemon)
+        d.state, d.cfg = {}, {"flight_sheet": {"algo": "pearlhash"}}
+        d.oc_by_algo = {str(k): v for k, v in e["oc"].items()}
+        forge, krig = {"key": "PRL", "algo": "pearlhash", "miner": "forge"}, {"key": "PRL", "algo": "pearlhash", "miner": "krig"}
+        self.assertEqual(d.oc_for(forge), ("pearlhash@forge", {"core_offset": "150", "pl": "290"}))
+        self.assertEqual(d.oc_for(krig), ("pearlhash", {"core_offset": "180", "pl": "300"}))
+        # tuned OCs: per algo and miner; one saved before 1.1.15 (per algo) serves any miner
+        d.oc_by_algo = {}
+        d.state["tuned_oc"] = {"pearlhash": {"oc": {"pl": "280"}}, "pearlhash@forge": {"oc": {"pl": "270"}}}
+        self.assertEqual(d.oc_for(forge), ("tuned", {"pl": "270"}))
+        self.assertEqual(d.oc_for(krig), ("tuned", {"pl": "280"}))
+        self.assertEqual(d.tuned_entry("pearlhash", "krig")[0], "pearlhash")
+        # same "tuned" label, other values: applied again
+        applied, saved = [], hs.apply_oc
+        hs.apply_oc = lambda oc, label: applied.append(oc)
+        try:
+            d.oc_current = None
+            d.set_oc(forge)
+            d.set_oc(forge)
+            d.set_oc(krig)
+        finally:
+            hs.apply_oc = saved
+        self.assertEqual(applied, [{"pl": "270"}, {"pl": "280"}])
+        # the line a tuning gives: miner= only for a miner that is not the one picked by default
+        self.assertEqual(hs.oc_line("pearlhash", {"pl": "300"}, "forge"), "oc pearlhash miner=forge pl=300")
+        self.assertEqual(hs.oc_line("pearlhash", {"pl": "300"}), "oc pearlhash pl=300")
+        d.coins = {"PRL": {"algo": "pearlhash", "miner": "forge", "urls": ["stratum+ssl://prl-eu.kryptex.network:8048"]},
+                   "XEL": {"algo": "xelishashv3", "miner": "srbminer", "urls": ["stratum+tcp://xel"]}}
+        self.assertEqual(d.forced_miner("PRL"), "forge")
+        d.coins["PRL"]["miner"] = "krig"
+        self.assertIsNone(d.forced_miner("PRL"))
+
     def test_request_auto(self):
         d = hs.Daemon.__new__(hs.Daemon)
         d.coins = {"ETC": {"algo": "etchash"}}
@@ -2630,7 +2669,7 @@ class TuneDaemon(unittest.TestCase):
         hs.gpu_locks = gpu_locks
         hs.apply_oc = apply_oc_relock
         d = hs.Daemon.__new__(hs.Daemon)
-        d.coins = {"PRL": {"key": "PRL", "algo": "pearlhash", "urls": ["stratum+ssl://prl"], "miner": "krig"}}
+        d.coins = {"PRL": {"key": "PRL", "algo": "pearlhash", "urls": ["stratum+ssl://prl-eu.kryptex.network:8048"], "miner": "krig"}}
         d.cfg = {"flight_sheet": {"algo": "pearlhash"}}
         d.oc_by_algo = {"pearlhash": {"core_offset": "180", "core_lock": "1875", "mem_lock": "810", "pl": "280"}}
         d.state, d.state_path, d.url_idx, d.api_port = {}, "x", {}, 40210
@@ -2699,7 +2738,7 @@ class TuneDaemon(unittest.TestCase):
         res = d.state["tune"]
         self.assertIsNone(res.get("error"))
         self.assertEqual(res["profile"]["kind"], "memory")
-        tuned = d.state["tuned_oc"]["etchash"]["oc"]
+        tuned = d.state["tuned_oc"]["etchash@srbminer"]["oc"]
         # 200 MHz steps up to 1200, 1400 fails: 100 MHz steps from 1200, 1300 brings nothing
         self.assertEqual(tuned["mem_offset"], "1200")
         self.assertEqual(d.oc_for(d.coins["ETC"])[0], "tuned")
@@ -2707,7 +2746,7 @@ class TuneDaemon(unittest.TestCase):
         self.assertEqual((m["hs"], m["oc"]), ((9500 + 1200) * 1e4 * 2, d.oc_sig("ETC")))
         self.assertEqual(d.hashrate("ETC"), m["hs"])
         self.assertEqual(d.state["card_hints"]["mem_offset_fail"], [1400, 1400])
-        self.assertEqual(d.state["tuned_oc"]["etchash"]["steps"], [["mem_offset", 100, 1]])
+        self.assertEqual(d.state["tuned_oc"]["etchash@srbminer"]["steps"], [["mem_offset", 100, 1]])
         # steady hashrate: steps end after 60 s of measure instead of 3 min; the validation runs whole
         self.assertTrue(all(st.get("early") for st in res["steps"] if st["phase"] not in ("validate",) and not st["event"]))
         self.assertFalse(any(st.get("early") for st in res["steps"] if st["phase"] == "validate"))
