@@ -4962,8 +4962,20 @@ class Daemon(object):
         if self.bench and self.bench["key"] == key:
             return "%s bench" % key
         if getattr(self, "tune", None) and self.tune["key"] == key:
-            return "%s OC tune" % key
+            return "%s %s" % (key, self.tune_label())
         return key
+
+    def tune_label(self, now=None):
+        """Short tuning status for the HiveOS miner line: 'tune probe #2', 'tune raise core #7',
+        'tune core_lock #4' (manual), 'tune validate 12/30m'."""
+        t = self.tune
+        tu = t["tuner"]
+        name = getattr(tu, "stage_name", None) or tu.field or "OC"
+        if tu.phase == "validate" or name == "validate":
+            r = t.get("round") or {}
+            done = int(((now or time.time()) - r["started"]) // 60) if r.get("started") else 0
+            return "tune validate %d/%dm" % (min(done, t["validate_sec"] // 60), t["validate_sec"] // 60)
+        return "tune %s #%d" % (name, len(t["steps"]) + 1)
 
     def hiveos_stats(self):
         with self.lock:
@@ -4979,7 +4991,9 @@ class Daemon(object):
                     stats["fan"] = [sensors.get(b, (0, 0))[1] for b in stats["bus_numbers"]]
             stats.setdefault("uptime", int(time.time() - child.started))
             # e.g. "0.14.2 PRL 8.01$/d", "0.14.2 XEL bench (top PRL 8.01$/d)"; miner name in the log
-            stats["ver"] = "%s %s%s" % (VERSION, self.activity(child), self.top_label(self.shown_key(child)))
+            tuning = getattr(self, "tune", None) and self.tune["key"] == self.shown_key(child)
+            stats["ver"] = "%s %s%s" % (VERSION, self.activity(child),  # a tuning: its step, not "measuring"
+                                        "" if tuning else self.top_label(self.shown_key(child)))
             if child.coin.get("algo"):
                 stats["algo"] = child.coin["algo"]
         return {"khs": khs, "stats": stats, "coin": child.coin["key"]}

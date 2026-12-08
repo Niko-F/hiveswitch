@@ -1816,6 +1816,20 @@ class SimGpus(object):
 class AutoTune(unittest.TestCase):
     STOCK = {"pl": "300"}
 
+    def test_tune_label(self):
+        tu = hs.AutoTuner(self.STOCK, 2, "perf")
+        fake = type("D", (), {})()
+        fake.tune = {"tuner": tu, "steps": [{}], "validate_sec": 1800, "round": {"started": 1000}}
+        self.assertEqual(hs.Daemon.tune_label(fake, 1100), "tune probe #2")  # HiveOS miner line
+        tu.stage_name, tu.phase = "raise core", "climb"
+        fake.tune["steps"] = [{}] * 6
+        self.assertEqual(hs.Daemon.tune_label(fake, 1100), "tune raise core #7")
+        tu.stage_name, tu.phase = "validate", "validate"
+        self.assertEqual(hs.Daemon.tune_label(fake, 1000 + 12 * 60 + 5), "tune validate 12/30m")
+        manual = hs.OcTuner({"core_lock": "1875", "pl": "280"}, 2)
+        fake.tune["tuner"] = manual
+        self.assertEqual(hs.Daemon.tune_label(fake, 1100), "tune core_lock #7")
+
     def test_memory_algo_perf(self):
         sim = SimGpus("memory")
         tu = hs.AutoTuner(self.STOCK, 2, "perf")

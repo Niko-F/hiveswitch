@@ -472,7 +472,8 @@ from Coinbase, CoinGecko as backup; the developer fee is not deducted). `option 
 - The HiveOS miner line stays short (so the app still shows the total hashrate): the coin
   mined and its profit, `1.0.0 PRL 8.01$/d`, or the most profitable coin when it is another
   one, `1.0.0 XEL bench (top PRL 8.01$/d)`, or `1.0.0 PRL measuring` while the coin mined is
-  measured again after an OC change. The miner used is in the log.
+  measured again after an OC change. During an OC tuning it shows the stage and step:
+  `1.0.0 PRL tune raise core #7`, `1.0.0 PRL tune validate 12/30m`. The miner used is in the log.
 - HiveOS messages tell when the top coin changes, when a coin not in your config would earn well, and
   more: see [HiveOS messages](#hiveos-messages).
 - The full ranking, from Hive Shell:
