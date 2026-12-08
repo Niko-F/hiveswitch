@@ -2875,7 +2875,8 @@ def tune_report(r, last=None):
                                                else "", r.get("phase")))
     elif r.get("line"):
         out.append("Status: done")
-        out.append("Put in Extra config: %s" % r["line"])
+        out.append("Put in Extra config (one line):")
+        out.append("  %s" % r["line"])
     else:
         out.append("Status: ended, %s. Your config OC is used (no OC to keep from this tuning)." % r.get("error"))
     start_v = r.get("start") or []
@@ -2883,7 +2884,8 @@ def tune_report(r, last=None):
     first, best = r.get("first_hs") or [], r.get("best_hs") or []
     steps = r.get("steps") or []
     hs_label = None
-    if not any(first) and steps:  # automatic tuning: first step -> latest measure of each GPU
+    if (r.get("what") == "auto" or not any(first)) and steps:
+        # automatic tuning: its first/best are those of its last stage; first step -> latest measure
         n = max(len(st.get("hs") or []) for st in steps)
         pick = lambda seq, i: next((st["hs"][i] for st in seq if i < len(st.get("hs") or []) and st["hs"][i]), None)
         first = [pick(steps, i) for i in range(n)]

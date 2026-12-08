@@ -1750,7 +1750,7 @@ class OcTune(unittest.TestCase):
                "start": tu.start, "final": tu.good, "first_hs": [125.3e12, 126.4e12], "best_hs": [124.3e12, 128.4e12],
                "states": tu.state, "why": tu.why, "steps": steps, "line": hs.oc_line("pearlhash", tu.final_oc())}
         text = hs.tune_report(rec)
-        self.assertIn("Put in Extra config: oc pearlhash core=180 core_lock=1860,1905 mem_lock=810 pl=280", text)
+        self.assertIn("Put in Extra config (one line):\n  oc pearlhash core=180 core_lock=1860,1905 mem_lock=810 pl=280", text)
         self.assertIn("GPU0  03:00  1875   1860", text)
         self.assertIn("(-0.8 %), GPU error at 1890", text)
         self.assertIn("22:00", text)
@@ -1762,7 +1762,7 @@ class OcTune(unittest.TestCase):
         self.assertIn(", the last 1 of 2 (all: hs --tune-status --all)", short)
         self.assertNotIn("  GPU0 1875 / 1875 MHz", short)
         # automatic tuning: no first/best hashrate recorded, taken from the steps; one stage item per line
-        auto = dict(rec, what="auto", first_hs=None, best_hs=None, profile={"kind": "power", "core": 0.004},
+        auto = dict(rec, what="auto", profile={"kind": "power", "core": 0.004},
                     stages=[["lower core", ["GPU0 core_lock 1860 -> 1860 (+0.0 %)", "GPU1 no gain at 1860"]]])
         text = hs.tune_report(auto)
         self.assertIn("hashrate first step -> latest", text)
