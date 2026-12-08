@@ -31,7 +31,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-VERSION = "1.1.13"
+VERSION = "1.1.14"
 USER_AGENT = "hiveswitch/" + VERSION
 WTM_COINS_URL = "https://whattomine.com/coins.json"
 # BTC price in USD, to show profits in $/day (first answering source wins)
@@ -4969,7 +4969,8 @@ class Daemon(object):
 
     def tune_label(self, now=None):
         """Short tuning status for the HiveOS miner line: 'tune probe #2', 'tune raise core #7',
-        'tune core_lock #4' (manual), 'tune validate 12/30m'."""
+        'tune raise core fine #9' (every GPU still climbing is at the small step: near the end of
+        the stage), 'tune core_lock #4' (manual), 'tune validate 12/30m'."""
         t = self.tune
         tu = t["tuner"]
         name = getattr(tu, "stage_name", None) or tu.field or "OC"
@@ -4977,6 +4978,11 @@ class Daemon(object):
             r = t.get("round") or {}
             done = int(((now or time.time()) - r["started"]) // 60) if r.get("started") else 0
             return "tune validate %d/%dm" % (min(done, t["validate_sec"] // 60), t["validate_sec"] // 60)
+        gstep, state = getattr(tu, "gstep", None), getattr(tu, "state", None)
+        fine, step = getattr(tu, "fine", 0), getattr(tu, "step", 0)
+        climbing = [g for g, st in zip(gstep or [], state or []) if st == "climb"]
+        if climbing and 0 < fine < step and all(g <= fine for g in climbing):
+            name += " fine"
         return "tune %s #%d" % (name, len(t["steps"]) + 1)
 
     def hiveos_stats(self):

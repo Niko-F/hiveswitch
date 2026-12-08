@@ -1824,6 +1824,13 @@ class AutoTune(unittest.TestCase):
         tu.stage_name, tu.phase = "raise core", "climb"
         fake.tune["steps"] = [{}] * 6
         self.assertEqual(hs.Daemon.tune_label(fake, 1100), "tune raise core #7")
+        climb = hs.OcTuner(self.STOCK, 2, "core", step=30, fine=15)
+        tu.stage = climb
+        self.assertEqual(hs.Daemon.tune_label(fake, 1100), "tune raise core #7")  # coarse steps
+        climb.gstep[0] = 15
+        self.assertEqual(hs.Daemon.tune_label(fake, 1100), "tune raise core #7")  # GPU 1 still coarse
+        climb.state[1] = "failed"
+        self.assertEqual(hs.Daemon.tune_label(fake, 1100), "tune raise core fine #7")
         tu.stage_name, tu.phase = "validate", "validate"
         self.assertEqual(hs.Daemon.tune_label(fake, 1000 + 12 * 60 + 5), "tune validate 12/30m")
         manual = hs.OcTuner({"core_lock": "1875", "pl": "280"}, 2)
