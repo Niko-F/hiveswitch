@@ -232,7 +232,7 @@ For scripts, the same answers come from the local API on port 40210 (`/profit`, 
 | `... --what mem` | tune the memory clock instead of the core |
 | `... --keep 0` | leave GPU 0 at its starting clock while the others are tuned |
 | `... --step 30 --minutes 5 --validate 60` | step in MHz (core: multiple of 15), minutes per step, minutes of the final validation |
-| `hs --tune-status` | the tuning report, during and after |
+| `hs --tune-status` | the tuning report, during and after: profile, result per GPU, the last 3 steps newest first (fits in `watch -n 30 hs --tune-status`); `--all` for every step |
 | `hs --tune-stop` | stop the tuning, your config OC is put back |
 
 **Miner** (HiveOS commands)

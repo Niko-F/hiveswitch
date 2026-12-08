@@ -2841,8 +2841,9 @@ def gpu_power():
     return sum(x[0] for x in r)
 
 
-def tune_report(r):
-    """Readable report of an OC tuning (running or finished): settings, result per GPU, every step."""
+def tune_report(r, last=None):
+    """Readable report of an OC tuning (running or finished): settings, result per GPU, the steps
+    newest first (only the `last` ones when given: hs --tune-status, which stays readable in watch)."""
     if not r:
         return "No OC tuning yet. Start one with: --tune COIN --pl WATTS [--step MHz] [--minutes N]\n"
     hm = lambda t: time.strftime("%H:%M", time.localtime(t)) if t else "?"
@@ -2859,14 +2860,19 @@ def tune_report(r):
     if r.get("what") == "auto":
         p = r.get("profile") or {}
         pct = lambda g: "%+.1f %%" % (g * 100) if isinstance(g, (int, float)) else "?"
-        out.append("Automatic tuning (%s)%s" % (r.get("goal") or "perf", ": the algo needs %s (core %s, memory %s%s)" % (
+        out.append("Automatic tuning (%s)%s" % (r.get("goal") or "perf", ": the algo needs %s" % (
             {"core": "the core clock", "memory": "the memory clock", "both": "both clocks",
-             "power": "power (neither clock helps)", "flat": "neither clock"}.get(p.get("kind"), p.get("kind")),
-            pct(p.get("core")), pct(p.get("memory")), ", power capped" if p.get("power_capped") else "") if p else ""))
+             "power": "power (neither clock helps)", "flat": "neither clock"}.get(p.get("kind"), p.get("kind")))
+            if p else ""))
+        if p:
+            out.append("  (core %s, memory %s%s)" % (pct(p.get("core")), pct(p.get("memory")),
+                                                    ", power capped" if p.get("power_capped") else ""))
         for name, lines in r.get("stages") or []:
-            out.append("  %s: %s" % (name, "; ".join(lines)))
+            out.append("  %s:" % name)
+            out += ["    %s" % x for x in lines]
     if r.get("running"):
-        out.append("Status: running (%s%s)" % (r.get("stage") + ", " if r.get("stage") else "", r.get("phase")))
+        out.append("Status: running (%s%s)" % (r.get("stage") + ", " if r.get("stage") and r.get("stage") != r.get("phase")
+                                               else "", r.get("phase")))
     elif r.get("line"):
         out.append("Status: done")
         out.append("Put in Extra config: %s" % r["line"])
@@ -2875,10 +2881,19 @@ def tune_report(r):
     start_v = r.get("start") or []
     final_v = (r.get("final") if r.get("running") or r.get("line") else r.get("last") or r.get("final")) or []
     first, best = r.get("first_hs") or [], r.get("best_hs") or []
+    steps = r.get("steps") or []
+    hs_label = None
+    if not any(first) and steps:  # automatic tuning: first step -> latest measure of each GPU
+        n = max(len(st.get("hs") or []) for st in steps)
+        pick = lambda seq, i: next((st["hs"][i] for st in seq if i < len(st.get("hs") or []) and st["hs"][i]), None)
+        first = [pick(steps, i) for i in range(n)]
+        best = [pick(steps[::-1], i) for i in range(n)]
+        hs_label = "first step -> latest"
     if start_v:
         out.append("")
         col = "now" if r.get("running") else "final" if r.get("line") else "last"
-        out.append("GPU   bus    start  %-5s  hashrate start -> %s" % (col, "best" if col == "last" else col))
+        out.append("GPU   bus    start  %-5s  hashrate %s" % (
+            col, hs_label or "start -> %s" % ("best" if col == "last" else col)))
         for i in range(len(start_v)):
             bus = (r.get("buses") or [])[i] if i < len(r.get("buses") or []) else None
             a = first[i] if i < len(first) else None
@@ -2888,11 +2903,14 @@ def tune_report(r):
             out.append("GPU%-2d %s  %-5s  %-5s  %s -> %s%s, %s" % (
                 i, "%02x:00" % bus if bus is not None else "?    ", start_v[i], final_v[i] if i < len(final_v) else "?",
                 fmt_hashrate(a) if a else "-", fmt_hashrate(b) if b else "-", gain, why))
-    steps = r.get("steps") or []
     if steps:
         out.append("")
-        out.append("Steps (per GPU: clock set / real clock, hashrate, power, temperature):")
-        for st in steps:
+        shown = steps[::-1][:last] if last else steps[::-1]
+        out.append("Steps, newest first%s:" % (
+            ", the last %d of %d (all: hs --tune-status --all)" % (len(shown), len(steps))
+            if len(shown) < len(steps) else ""))
+        out.append("(per GPU: clock set / real clock, hashrate, power, temperature)")
+        for st in shown:
             ev = st.get("event")
             out.append("%s %s%s%s" % (hm(st.get("t")), st.get("phase"),
                                       " - %s on GPU %s" % (ev, ",".join(map(str, st.get("bad") or [])) or "?")
@@ -4334,10 +4352,10 @@ class Daemon(object):
             return {"running": False, "queued": self.tune_request, "last": self.state.get("tune")}
         return dict(self.tune_record(), running=True)
 
-    def tune_report_text(self):
+    def tune_report_text(self, last=None):
         if self.tune:
-            return tune_report(self.tune_status())
-        text = tune_report(self.state.get("tune"))
+            return tune_report(self.tune_status(), last)
+        text = tune_report(self.state.get("tune"), last)
         if self.tune_request:
             text = "Queued: %s\n\n" % self.tune_request + text
         return text
@@ -5012,7 +5030,9 @@ class Daemon(object):
                         coin = dict(kv.partition("=")[::2] for kv in query.split("&") if kv).get("coin")
                         text = daemon.history_text(coin)
                     else:
-                        text = daemon.profit_text() if p == "/profit" else daemon.tune_report_text()
+                        last = dict(kv.partition("=")[::2] for kv in query.split("&") if kv).get("last")
+                        text = daemon.profit_text() if p == "/profit" else daemon.tune_report_text(
+                            int(last) if last and last.isdigit() and int(last) > 0 else None)
                     data = text.encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "text/plain; charset=utf-8")
@@ -5147,7 +5167,7 @@ def tune_cli(args):
     url = "http://127.0.0.1:%d/tune" % args.api_port
     if args.tune_status and not (args.tune or args.tune_stop):
         try:
-            with urllib.request.urlopen(url + "/report", timeout=10) as resp:
+            with urllib.request.urlopen(url + "/report" + ("" if args.all else "?last=3"), timeout=10) as resp:
                 print(resp.read().decode("utf-8"), end="")
             return 0
         except Exception as e:
@@ -5208,7 +5228,9 @@ def main(argv=None):
     g = p.add_argument_group("OC tuning")
     g.add_argument("--tune", metavar="COIN", help="tune the OC of COIN's algo (needs --pl, except with "
                    "--what auto)")
-    g.add_argument("--tune-status", action="store_true", help="show the running or last OC tuning")
+    g.add_argument("--tune-status", action="store_true", help="show the running or last OC tuning (its last "
+                   "3 steps, newest first; --all: every step)")
+    g.add_argument("--all", action="store_true", help="with --tune-status: every step")
     g.add_argument("--tune-stop", action="store_true", help="stop the running OC tuning")
     g.add_argument("--pl", type=int, help="power limit in W for --tune, never exceeded")
     g.add_argument("--what", choices=("auto", "core", "mem"), default="core",

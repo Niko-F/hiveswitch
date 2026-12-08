@@ -1757,6 +1757,19 @@ class OcTune(unittest.TestCase):
         self.assertIn("climb - GPU error on GPU 0", text)
         self.assertIn("  GPU0 1890 / ? MHz  no hashrate  ? W  ? C  <- failed", text)
         self.assertIn("  GPU1 1890 / 1890 MHz  127.40 TH/s  275 W  59 C", text)
+        self.assertLess(text.index("climb - GPU error"), text.index("base"))  # newest first
+        short = hs.tune_report(rec, last=1)  # hs --tune-status: the last steps only
+        self.assertIn(", the last 1 of 2 (all: hs --tune-status --all)", short)
+        self.assertNotIn("  GPU0 1875 / 1875 MHz", short)
+        # automatic tuning: no first/best hashrate recorded, taken from the steps; one stage item per line
+        auto = dict(rec, what="auto", first_hs=None, best_hs=None, profile={"kind": "power", "core": 0.004},
+                    stages=[["lower core", ["GPU0 core_lock 1860 -> 1860 (+0.0 %)", "GPU1 no gain at 1860"]]])
+        text = hs.tune_report(auto)
+        self.assertIn("hashrate first step -> latest", text)
+        self.assertIn("125.30 TH/s -> 125.30 TH/s", text)  # GPU0 failed later: its latest measure
+        self.assertIn("126.40 TH/s -> 127.40 TH/s", text)
+        self.assertIn("  lower core:\n    GPU0 core_lock 1860 -> 1860 (+0.0 %)\n    GPU1 no gain at 1860", text)
+        self.assertIn("the algo needs power (neither clock helps)\n  (core +0.4 %", text)
 
     def test_cli_requires_pl(self):
         self.assertEqual(hs.main(["--tune", "PRL"]), 2)
