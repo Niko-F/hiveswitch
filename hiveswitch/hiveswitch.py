@@ -31,7 +31,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-VERSION = "1.1.12"
+VERSION = "1.1.13"
 USER_AGENT = "hiveswitch/" + VERSION
 WTM_COINS_URL = "https://whattomine.com/coins.json"
 # BTC price in USD, to show profits in $/day (first answering source wins)
@@ -2776,6 +2776,63 @@ def gpu_readings():
     return res
 
 
+def gpu_live():
+    """What each GPU runs at now, by nvidia-smi index: [{"gpu", "bus" ('03:00'), "core", "mem" (MHz),
+    "power", "pl" (W), "temp" (C), "fan" (%), "power_capped"}], a value None when the driver gives
+    none ([N/A]); [] if nvidia-smi is unavailable. hs --oc shows it next to the OC asked for."""
+    exe = shutil.which("nvidia-smi")
+    if not exe:
+        return []
+    try:
+        out = subprocess.run([exe, "--query-gpu=index,pci.bus,clocks.sm,clocks.mem,power.draw,power.limit,"
+                              "temperature.gpu,fan.speed,clocks_throttle_reasons.sw_power_cap",
+                              "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=10).stdout
+    except Exception:
+        return []
+
+    def num(x):
+        try:
+            return float(x)
+        except ValueError:
+            return None
+    res = []
+    for line in out.splitlines():
+        p = [x.strip() for x in line.split(",")]
+        if len(p) < 9 or not p[0].isdigit():
+            continue
+        try:
+            bus = "%02x:00" % int(p[1], 16)
+        except ValueError:
+            bus = None
+        v = [num(x) for x in p[2:8]]
+        res.append({"gpu": int(p[0]), "bus": bus,
+                    "core": None if v[0] is None else int(v[0]), "mem": None if v[1] is None else int(v[1]),
+                    "power": v[2], "pl": None if v[3] is None else int(round(v[3])),
+                    "temp": None if v[4] is None else int(v[4]), "fan": None if v[5] is None else int(v[5]),
+                    "power_capped": p[8].lower() == "active"})
+    return res
+
+
+def gpu_live_text(gpus):
+    """Lines of hs --oc for gpu_live(): 'GPU 0 (03:00): core 1860 MHz, mem 810 MHz, 299/300 W
+    (power limit reached), 52 C, fan 100 %'."""
+    if not gpus:
+        return []
+    out = ["Now on the GPUs (nvidia-smi):"]
+    for g in gpus:
+        parts = ["core %s MHz" % (g["core"] if g["core"] is not None else "?"),
+                 "mem %s MHz" % (g["mem"] if g["mem"] is not None else "?")]
+        if g["power"] is not None:
+            parts.append("%d/%s W" % (round(g["power"]), g["pl"] if g["pl"] is not None else "?")
+                         + (" (power limit reached)" if g["power_capped"] else ""))
+        if g["temp"] is not None:
+            parts.append("%d C" % g["temp"])
+        if g["fan"] is not None:
+            parts.append("fan %d %%" % g["fan"])
+        out.append("  GPU %d%s: %s" % (g["gpu"], " (%s)" % g["bus"] if g["bus"] else "", ", ".join(parts)))
+    return out
+
+
 def gpu_power():
     """Total power draw (W) of the GPUs from nvidia-smi, or None if a GPU gives none."""
     r = gpu_readings()
@@ -4781,6 +4838,9 @@ class Daemon(object):
             if d and not t:
                 out.append(pad + "tuned OC dropped %s after repeated GPU errors (%s); not tuned again"
                            % (when(d.get("t")), d.get("what")))
+        live = gpu_live_text(gpu_live())
+        if live:
+            out += [""] + live
         return "\n".join(out) + "\n"
 
     # -- self-update ------------------------------------------------------ #

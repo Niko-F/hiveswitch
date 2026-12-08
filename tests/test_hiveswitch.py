@@ -1946,6 +1946,25 @@ class AutoTune(unittest.TestCase):
         finally:
             hs.shutil.which, hs.subprocess.run = saved
 
+    def test_gpu_live(self):
+        out = "\n".join(["0, 0x03, 1860, 810, 299.12, 300.00, 52, 100, Not Active",
+                         "1, 0x22, 1800, 810, 255.40, 300.00, 50, [N/A], Active"])
+        saved = hs.shutil.which, hs.subprocess.run
+        hs.shutil.which = lambda name: "/usr/bin/nvidia-smi"
+        hs.subprocess.run = lambda *a, **k: type("R", (), {"stdout": out})()
+        try:
+            gpus = hs.gpu_live()
+        finally:
+            hs.shutil.which, hs.subprocess.run = saved
+        self.assertEqual(gpus[0], {"gpu": 0, "bus": "03:00", "core": 1860, "mem": 810, "power": 299.12, "pl": 300,
+                                   "temp": 52, "fan": 100, "power_capped": False})
+        self.assertIsNone(gpus[1]["fan"])
+        self.assertTrue(gpus[1]["power_capped"])
+        text = "\n".join(hs.gpu_live_text(gpus))
+        self.assertIn("GPU 0 (03:00): core 1860 MHz, mem 810 MHz, 299/300 W, 52 C, fan 100 %", text)
+        self.assertIn("GPU 1 (22:00): core 1800 MHz, mem 810 MHz, 255/300 W (power limit reached), 50 C", text)
+        self.assertEqual(hs.gpu_live_text([]), [])
+
     def test_hints_found(self):
         sim = SimGpus("memory", mem_max=11000)  # fails above +1500
         tu = hs.AutoTuner({"pl": "400"}, 2, "perf")

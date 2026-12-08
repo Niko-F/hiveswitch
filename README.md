@@ -205,7 +205,7 @@ name). Both stand for `python3 /hive/miners/custom/hiveswitch/hiveswitch.py`, wh
 | `hs --log` | the log, live (Ctrl+C to quit): switches, benchmarks, failovers, errors; `hs --log 500` starts further back |
 | `hs --profit` | the profit ranking of your coins in $/day (or `unit`/`period`), and the day averages of the coin mined |
 | `hs --history [COIN]` | profitability history of a coin (default: the coin mined): day averages over 7 days, every hour of the last 48 h |
-| `hs --oc` | the OC of every algo: where it comes from (`oc` line, `tuned`, `flight sheet`, `stock`), its values per GPU, when it was tuned, and the automatic step backs after GPU errors |
+| `hs --oc` | the OC of every algo: where it comes from (`oc` line, `tuned`, `flight sheet`, `stock`), its values per GPU, when it was tuned, and the automatic step backs after GPU errors; then what each GPU really runs at now (core and memory clock, power and limit, temperature, fan), which the HiveOS dashboard's OC columns do not show |
 | `hs --status` | full state (JSON): coin mined, measured hashrates, switch history, pools in use, fee |
 | `hs --hiveos` | the stats sent to HiveOS (JSON) |
 | `hs --rank` | the ranking computed once, from the current config |
