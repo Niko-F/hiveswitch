@@ -81,13 +81,13 @@ MINERS = {
     # Multi-algo miner. On Kryptex pools Pearl and Quantus go to KRig (0 % fee there, 2 % in
     # SRBMiner); force "miner": "srbminer" on a coin to override.
     "srbminer": {
-        "version": "3.9.2",
+        "version": "3.9.3",
         "url": "https://github.com/doktor83/SRBMiner-Multi/releases/download/{version}/"
                "SRBMiner-Multi-{version_dash}-Linux.tar.gz",
-        "sha256": "c358fea20d6ae4d48445d8ad25d8b7bd5aaf6f30270bd3f13b2b8ac3ef701a55",
+        "sha256": "cd0643aa09052229e6238b7121b3384b329b1d9757b735047c923d71ddbd2476",
         "binary": "SRBMiner-MULTI",
         "lib_dir": None,
-        # GPU algorithms of SRBMiner-MULTI 3.9.2 (README table, AMD/NVIDIA columns)
+        # GPU algorithms of SRBMiner-MULTI 3.9.2 (README table, AMD/NVIDIA columns); 3.9.3 only adds neb (AMD)
         "algos": ["progpow_epic", "evrprogpow", "qhash", "autolykos2", "kawpow", "etchash", "ethash", "fishhash",
                   "progpow_zano", "firopow", "meowpow", "xelishashv3", "heavyhash", "blake3_decred", "phihash",
                   "oggpow", "verthash", "xhash", "sha256d_csd", "cryptonight_gpu", "quantus", "noid",
@@ -122,15 +122,15 @@ MINERS = {
         "args": lambda job, port: lolminer_args(job, port),
         "stats": "lolminer",
     },
-    # NVIDIA and AMD, closed source. github.com/0xHashRaptor/ForgeMiner release v2.1.3 (2026-12-01),
-    # asset ForgeMiner-2.1.3.tar.gz (the HiveOS package: ForgeMiner/2.1.3/forge + neb-datasets.bin),
+    # NVIDIA and AMD, closed source. github.com/0xHashRaptor/ForgeMiner release v2.1.4 (2026-12-06),
+    # asset ForgeMiner-2.1.4.tar.gz (the HiveOS package: ForgeMiner/2.1.4/forge + neb-datasets.bin),
     # sha256 as published in the release's "Checksums (sha256)" and GitHub's digest; checked on rig2.
     # Only with miner=forge (opt-in): on rig2, Quantus on Kryptex 1.918 GH/s vs 1.83 for KRig at the
     # same OC, ~4 % CPU vs ~314 %; Pearl about even once its 1 % fee is counted.
     "forge": {
-        "version": "2.1.3",
+        "version": "2.1.4",
         "url": "https://github.com/0xHashRaptor/ForgeMiner/releases/download/v{version}/ForgeMiner-{version}.tar.gz",
-        "sha256": "a6f7c7024035717ff300f7bf2f0f4be3342172ce03a1a4b54b709f8c20a52b59",
+        "sha256": "266f3a1ca1e3f29d00eb86bc5905af28d4a2682f1bc689ad99479e1ac6859684",
         "binary": "forge",
         "lib_dir": None,
         # as its HiveOS h-run.sh: FORGE_SMI, "under the miner screen the spawn env may not resolve

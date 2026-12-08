@@ -34,10 +34,10 @@ of your coins, and shows the usual stats in HiveOS.
 | Miner | Algorithms (`algo` value) | Miner fee |
 |---|---|---|
 | [KRig](https://github.com/kryptex/krig-miner) 1.8.2 | `pearlhash`, `quantus` (Kryptex pools only) | 0% on Kryptex (3% minimum elsewhere) |
-| [SRBMiner-MULTI](https://github.com/doktor83/SRBMiner-Multi) 3.9.2 | `kawpow`, `xelishashv3`, `progpow_epic`, `progpow_zano`, `evrprogpow`, `firopow`, `meowpow`, `autolykos2`, `etchash`, `ethash`, `fishhash`, `qhash`, `heavyhash`, `blake3_decred`, `phihash`, `oggpow`, `verthash`, `xhash`, `sha256d_csd`, `cryptonight_gpu`, `quantus`, `noid` (+ `pearlhash` if forced) | 0–3% depending on algo |
+| [SRBMiner-MULTI](https://github.com/doktor83/SRBMiner-Multi) 3.9.3 | `kawpow`, `xelishashv3`, `progpow_epic`, `progpow_zano`, `evrprogpow`, `firopow`, `meowpow`, `autolykos2`, `etchash`, `ethash`, `fishhash`, `qhash`, `heavyhash`, `blake3_decred`, `phihash`, `oggpow`, `verthash`, `xhash`, `sha256d_csd`, `cryptonight_gpu`, `quantus`, `noid` (+ `pearlhash` if forced) | 0–3% depending on algo |
 | [Rigel](https://github.com/rigelminer/rigel) 1.23.2 (NVIDIA only) | `alephium`, `abelian`, `autolykos2`, `etchash`, `ethash`, `fishhash`, `karlsenhashv2`, `kawpow` (RVN, QUAI, XNA), `nexapow`, `octopus`, `progpowz`, `sha256ton`, `sha3x`, `sha512256d`, `xelishashv3` | 0.7–2% depending on algo |
 | [lolMiner](https://github.com/Lolliedieb/lolMiner-releases) 1.98a | `alephium`, `autolykos2`, `etchash`, `ethash`, `fishhash`, `zelhash` (FLUX), `karlsenhashv2`, `nexapow`, `octopus`, `pyrinhashv2`, `sha512256d` (RXD), `ubqhash`, `sha3x`, `ethashb3` | 0.7–2% depending on algo |
-| [ForgeMiner](https://github.com/0xHashRaptor/ForgeMiner) 2.1.3 (closed source, only with `miner=forge`) | `pearlhash`, `quantus` | 1% |
+| [ForgeMiner](https://github.com/0xHashRaptor/ForgeMiner) 2.1.4 (closed source, only with `miner=forge`) | `pearlhash`, `quantus` | 1% |
 
 When several miners support an algo, the first one in this table is used (Rigel is
 skipped on rigs without NVIDIA GPUs, KRig on pools other than Kryptex, where its fee is
