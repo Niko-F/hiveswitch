@@ -589,6 +589,62 @@ class DaemonFailover(unittest.TestCase):
         finally:
             hs.time.time, hs.gpu_xids = real_time, saved_xids
 
+    def test_miner_exit_after_gpu_error(self):
+        """forge on PRL: Xid 109 on GPU0, then CUDA error 719 and exit code 1, 3 times in 12 min (HiveOS
+        said nothing): a HiveOS message names the GPU each time, restarts stay on the same pool."""
+        d = self.d
+        hs.time.time, real_time = (lambda: FakeChild.now), hs.time.time
+        saved = (hs.gpu_xids, hs.gpu_buses, hs.hive_message)
+        msgs, xids = [], []
+        try:
+            hs.gpu_xids = lambda: list(xids)
+            hs.gpu_buses = lambda: [3, 4, 34, 35]
+            hs.hive_message = lambda level, text: msgs.append((level, text))
+            d.start("COIN", "test")
+            for minutes in (0, 7, 5):
+                FakeChild.now += minutes * 60
+                xids.append((d.xid_mark + 10, "0000:03:00", 109))
+                dead = d.child
+                dead.alive = lambda: False
+                dead.proc = type("P", (), {"returncode": 1})()
+                d.check_child()
+                self.assertIsNot(d.child, dead)
+                self.assertIn("prl-eu", self.url())  # same pool, no failover
+            self.assertEqual(len(msgs), 3, msgs)
+            self.assertEqual(msgs[0][0], "danger")
+            self.assertIn("Xid 109 on 03:00 (GPU0)", msgs[0][1])
+            self.assertIn("exited with code 1", msgs[0][1])
+            self.assertEqual(d.pool_fails, 0)
+            # the same Xid is not reported again; an exit without a new Xid sends no GPU message
+            for _ in range(2):
+                FakeChild.now += 10
+                d.child.alive = lambda: False
+                d.child.proc = type("P", (), {"returncode": 1})()
+                d.check_child()
+            self.assertEqual(len(msgs), 3)
+        finally:
+            hs.time.time = real_time
+            hs.gpu_xids, hs.gpu_buses, hs.hive_message = saved
+
+    def test_gpu_messages_rate_limited(self):
+        d = self.d
+        hs.time.time, real_time = (lambda: FakeChild.now), hs.time.time
+        saved = (hs.gpu_xids, hs.gpu_buses, hs.hive_message)
+        msgs, xids = [], []
+        try:
+            hs.gpu_xids = lambda: list(xids)
+            hs.gpu_buses = lambda: []
+            hs.hive_message = lambda level, text: msgs.append(text)
+            for step in (0, 60, d.GPU_MSG_SEC):
+                FakeChild.now += step
+                xids.append((d.xid_mark + 1, "0000:03:00", 109))
+                self.assertTrue(d.check_gpu_errors("PRL"))
+            self.assertEqual(len(msgs), 2)  # the second one, 60 s after the first, only in the log
+            self.assertIn("(Xid 109 on 03:00)", msgs[0])  # GPU index unknown: bus only
+        finally:
+            hs.time.time = real_time
+            hs.gpu_xids, hs.gpu_buses, hs.hive_message = saved
+
     def test_share_stall(self):
         d = self.d
         hs.time.time, real_time = (lambda: FakeChild.now), hs.time.time
@@ -2776,7 +2832,7 @@ class TuneDaemon(unittest.TestCase):
                 self.assertEqual((last["field"], last["gpus"], last["by"]), ("mem_offset", [1], -100))
                 self.assertEqual(d.hashrate("ETC"), 4e8)  # measure kept for the new OC
         self.assertIsNone(entry)  # the 4th error: tuned OC dropped
-        self.assertEqual(d.state["tuned_dropped"]["etchash"]["what"], "Xid 79 on 22:00")
+        self.assertEqual(d.state["tuned_dropped"]["etchash"]["what"], "Xid 79 on 22:00 (GPU1)")
         self.assertIn("tuned OC dropped", d.oc_text())
         self.assertEqual(len(d.starts), 4)
         self.assertTrue(any("tuned OC dropped" in m for m in self.msgs))

@@ -300,10 +300,11 @@ default power limit).
   after 30 min; it is not switched away meanwhile). Other coins of that algo are benchmarked
   again (`autobench`, or `hs --bench COIN`). Moving the flight sheet OC into an `oc` line with the
   same values keeps the measurements.
-- If the miner stops hashing after an NVIDIA driver error (`Xid` in `dmesg`, typically a too
-  high core clock), hiveswitch says so in the log and in a HiveOS message and restarts the
-  miner at once on the same pool (a GPU error is not a pool failure). Lower the OC of that
-  algo; reboot the rig if the hashrate does not come back.
+- If the miner stops hashing or exits after an NVIDIA driver error (`Xid` in `dmesg`, typically
+  a too high core clock), hiveswitch says so in the log and in a HiveOS message naming the GPU
+  (`Xid 109 on 03:00 (GPU0)`; HiveOS itself does not report it) and restarts the miner at once
+  on the same pool (a GPU error is not a pool failure). At most one such message every 5 min.
+  Lower the OC of that algo (or of that GPU); reboot the rig if the hashrate does not come back.
 - HiveOS applies its own OC at once whenever you change it in the flight sheet; when the
   running coin uses an `oc` line, hiveswitch puts that OC back within seconds. To try OC
   values for such a coin, change its `oc` line, not the flight sheet.

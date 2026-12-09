@@ -31,7 +31,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-VERSION = "1.1.15"
+VERSION = "1.1.16"
 USER_AGENT = "hiveswitch/" + VERSION
 WTM_COINS_URL = "https://whattomine.com/coins.json"
 # BTC price in USD, to show profits in $/day (first answering source wins)
@@ -1971,6 +1971,16 @@ def gpu_buses():
         return []
 
 
+def xid_text(xids, buses):
+    """[(t, '0000:03:00', 109)], GPU buses -> 'Xid 109 on 03:00 (GPU0)'."""
+    idx = {b: i for i, b in enumerate(buses)}
+    out = set()
+    for _, pci, code in xids:
+        i = idx.get(xid_bus(pci))
+        out.add("Xid %d on %s%s" % (code, pci.replace("0000:", ""), "" if i is None else " (GPU%d)" % i))
+    return ", ".join(sorted(out))
+
+
 def xid_bus(pci):
     """'0000:03:00' (Xid line) -> 3."""
     try:
@@ -3828,13 +3838,22 @@ class Daemon(object):
             self.crashes = [t for t in self.crashes if now - t < 600] + [now]
             log.error("%s exited with code %s (%d crash(es) in 10 min)", self.child.coin["miner"], code,
                       len(self.crashes))
-            if len(self.crashes) >= 5:
+            # a GPU error (Xid) made the miner exit (forge on PRL: Xid 109, CUDA error 719, exit code 1)
+            if self.oc_current == "tuned" and self.check_tuned_errors(exited=True):
+                self.crashes.pop()  # not the pool's fault
+                return  # tuned OC one step back, miner restarted
+            gpu = self.check_gpu_errors(key, "the miner exited with code %s" % code)
+            if gpu:  # not the pool's fault: does not count toward a pool failover
+                self.crashes.pop()
+                self.gpu_crashes = [t for t in getattr(self, "gpu_crashes", []) if now - t < 600] + [now]
+            if len(self.crashes) >= 5 or len(getattr(self, "gpu_crashes", [])) >= 5:
                 hive_message("danger", "hiveswitch: %s keeps crashing" % self.child.coin["miner"])
                 time.sleep(60)
             if len(self.crashes) >= 3 and key in self.coins and len(self.coins[key]["urls"]) > 1:
                 self.crashes = []
                 return self.failover(key, "miner exited 3 times in 10 min", time.time())
-            self.start(key, "exit code %s" % code, record=False)
+            # a GPU error is not the pool's fault: restart on the same pool
+            self.start(key, "GPU error" if gpu else "exit code %s" % code, record=False)
 
     # -- pool failover ---------------------------------------------------- #
     def failover(self, key, reason, now):
@@ -3879,19 +3898,25 @@ class Daemon(object):
         self.oc_current = None
         self.set_oc(self.child.coin)
 
-    def check_gpu_errors(self, key):
-        """No hashrate: True if the NVIDIA driver reported a new GPU error (Xid), after telling the
-        user. The miner process keeps a broken CUDA context, so the caller restarts it on the same
-        pool (KRig on 3080: back to full hashrate without a reboot)."""
+    GPU_MSG_SEC = 300  # at most one HiveOS message about GPU errors in this time
+
+    def check_gpu_errors(self, key, why="no hashrate"):
+        """No hashrate, or the miner exited: True if the NVIDIA driver reported a new GPU error (Xid),
+        after telling the user (log, and HiveOS message: HiveOS itself says nothing about Xids). The
+        miner process keeps a broken CUDA context, so the caller restarts it on the same pool (KRig on
+        3080: back to full hashrate without a reboot)."""
         new = [x for x in gpu_xids() if x[0] > self.xid_mark]
         if not new:
             return False
         self.xid_mark = max(x[0] for x in new)
-        what = ", ".join(sorted({"Xid %d on %s" % (code, pci.replace("0000:", "")) for _, pci, code in new}))
-        log.error("GPU error while mining %s (%s): the miner stopped hashing, restarting it on the same pool. "
-                  "Lower the OC of this algo; reboot the rig if the hashrate does not come back", key, what)
-        hive_message("danger", "hiveswitch: GPU error while mining %s (%s), no hashrate, miner restarted. "
-                     "Lower the OC; reboot if it does not recover" % (key, what))
+        what = xid_text(new, gpu_buses())
+        log.error("GPU error while mining %s (%s): %s, restarting it on the same pool. "
+                  "Lower the OC of this algo; reboot the rig if the hashrate does not come back", key, what, why)
+        now = time.time()
+        if now - getattr(self, "gpu_msg_at", 0) >= self.GPU_MSG_SEC:
+            self.gpu_msg_at = now
+            hive_message("danger", "hiveswitch: GPU error while mining %s (%s), %s, miner restarted. "
+                         "Lower the OC; reboot if it does not recover" % (key, what, why))
         return True
 
     def check_pool(self, now):
@@ -4783,26 +4808,27 @@ class Daemon(object):
         log.info("OC tune %s: %s at %s%s with the tuned OC, used in the profit ranking", t["key"], algo,
                  fmt_hashrate(total), ", %d W" % watts if watts else "")
 
-    def check_tuned_errors(self):
+    def check_tuned_errors(self, exited=False):
         """A GPU error (Xid) while mining with a tuned OC: that GPU goes one step back on the last
         clock the tuning raised, and the miner restarts. After TUNE_HEAL_MAX of them the tuned OC
         of the algo is dropped (back to no OC; not tuned again) and the user is told."""
-        if not self.child or not self.child.alive() or self.oc_current != "tuned" or self.bench or self.tune:
-            return
+        if not self.child or (not exited and not self.child.alive()) or self.oc_current != "tuned" \
+                or self.bench or self.tune:
+            return False
         key = self.child.coin["key"]
         algo = (self.child.coin.get("algo") or "").lower()
         tkey, entry = self.tuned_entry(algo, self.child.coin.get("miner"))
         if key not in self.coins or not entry:
-            return
+            return False
         new = [x for x in gpu_xids() if x[0] > self.xid_mark]
         if not new:
-            return
+            return False
         self.xid_mark = max(x[0] for x in new)
         buses = gpu_buses()
         idx = {b: i for i, b in enumerate(buses)}
         n = len(buses) or 1
         bad = sorted({idx[xid_bus(p)] for _, p, _ in new if xid_bus(p) in idx}) or list(range(n))
-        what = ", ".join(sorted({"Xid %d on %s" % (c, p.replace("0000:", "")) for _, p, c in new}))
+        what = xid_text(new, buses)
         old_sig = self.oc_sig(key)
         steps = entry.get("steps") or []
         entry["heals"] = entry.get("heals", 0) + 1
@@ -4836,6 +4862,7 @@ class Daemon(object):
         save_json(self.state_path, self.state)
         self.oc_current = None
         self.start(key, "GPU error with the tuned OC", record=False)
+        return True
 
     # -- OC table (hs --oc, /oc) ----------------------------------------- #
     def oc_table(self):
