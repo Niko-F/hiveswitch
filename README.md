@@ -302,7 +302,8 @@ default power limit).
   same values keeps the measurements.
 - If the miner stops hashing or exits after an NVIDIA driver error (`Xid` in `dmesg`, typically
   a too high core clock), hiveswitch says so in the log and in a HiveOS message naming the GPU
-  (`Xid 109 on 03:00 (GPU0)`; HiveOS itself does not report it) and restarts the miner at once
+  that caused it (`GPU error on GPU0 ... Xid 109 on 03:00 (GPU0); Xid 31 on 3 other GPUs follows
+  from it`; HiveOS itself does not report it) and restarts the miner at once
   on the same pool (a GPU error is not a pool failure). At most one such message every 5 min.
   Lower the OC of that algo (or of that GPU); reboot the rig if the hashrate does not come back.
 - HiveOS applies its own OC at once whenever you change it in the flight sheet; when the
@@ -448,7 +449,7 @@ will be benchmarked again.
 | Setting | Benchmarks |
 |---|---|
 | `autobench=off` | none: `hs --bench COIN` when you want |
-| `autobench=new` (default) | coins with no valid measurement only: a new coin, a coin whose OC changed, every coin when the GPUs or the NVIDIA driver change |
+| `autobench=new` (default) | coins with no valid measurement only: a new coin, a coin whose OC changed, every coin when the GPUs or the NVIDIA driver change (not when a GPU is missing because it hung) |
 | `autobench=on` | as `new`, plus coins earning at least half of the top coin, measured again after 30 days (a coin far behind does not need a fresh measurement) |
 | `autobench=full` | as `new`, plus every coin measured again after 7 days |
 

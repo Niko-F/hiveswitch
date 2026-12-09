@@ -31,7 +31,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-VERSION = "1.1.16"
+VERSION = "1.1.17"
 USER_AGENT = "hiveswitch/" + VERSION
 WTM_COINS_URL = "https://whattomine.com/coins.json"
 # BTC price in USD, to show profits in $/day (first answering source wins)
@@ -1926,16 +1926,20 @@ def gpu_xids():
 
 
 def gpu_signature():
-    """'name|driver' per GPU from nvidia-smi, or '' if unavailable."""
+    """'name, driver' per GPU from nvidia-smi joined by ';', or '' if unavailable or abnormal
+    (an error or a line that is not 'name, driver', e.g. after a GPU fell off the bus)."""
     exe = shutil.which("nvidia-smi")
     if not exe:
         return ""
     try:
-        out = subprocess.run([exe, "--query-gpu=name,driver_version", "--format=csv,noheader"],
-                             capture_output=True, text=True, timeout=10).stdout
+        res = subprocess.run([exe, "--query-gpu=name,driver_version", "--format=csv,noheader"],
+                             capture_output=True, text=True, timeout=10)
     except Exception:
         return ""
-    return ";".join(line.strip() for line in out.splitlines() if line.strip())
+    lines = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+    if res.returncode or not lines or not all(re.match(r"^[^,]+,\s*\d+(\.\d+)+$", l) for l in lines):
+        return ""
+    return ";".join(lines)
 
 
 def gpu_locks():
@@ -1971,14 +1975,28 @@ def gpu_buses():
         return []
 
 
+def xid_culprits(xids):
+    """The Xids that caused the error. With one CUDA context for all GPUs (forge, KRig), one GPU's
+    error (e.g. Xid 109 on 03:00) is followed by Xid 31 (MMU fault) on every other GPU: when the
+    batch has other codes, the Xid 31 are consequences."""
+    cause = [x for x in xids if x[2] != 31]
+    return cause or list(xids)
+
+
 def xid_text(xids, buses):
-    """[(t, '0000:03:00', 109)], GPU buses -> 'Xid 109 on 03:00 (GPU0)'."""
+    """[(t, '0000:03:00', 109), (t, '0000:04:00', 31)], GPU buses
+    -> 'Xid 109 on 03:00 (GPU0); Xid 31 on 1 other GPU follows from it'."""
     idx = {b: i for i, b in enumerate(buses)}
+    cause = xid_culprits(xids)
     out = set()
-    for _, pci, code in xids:
+    for _, pci, code in cause:
         i = idx.get(xid_bus(pci))
         out.add("Xid %d on %s%s" % (code, pci.replace("0000:", ""), "" if i is None else " (GPU%d)" % i))
-    return ", ".join(sorted(out))
+    text = ", ".join(sorted(out))
+    others = {xid_bus(p) for _, p, _ in xids} - {xid_bus(p) for _, p, _ in cause}
+    if others:
+        text += "; Xid 31 on %d other GPU%s follows from it" % (len(others), "s" if len(others) > 1 else "")
+    return text
 
 
 def xid_bus(pci):
@@ -3909,14 +3927,19 @@ class Daemon(object):
         if not new:
             return False
         self.xid_mark = max(x[0] for x in new)
-        what = xid_text(new, gpu_buses())
-        log.error("GPU error while mining %s (%s): %s, restarting it on the same pool. "
-                  "Lower the OC of this algo; reboot the rig if the hashrate does not come back", key, what, why)
+        buses = gpu_buses()
+        what = xid_text(new, buses)
+        idx = {b: i for i, b in enumerate(buses)}
+        gpus = sorted({idx[xid_bus(p)] for _, p, _ in xid_culprits(new) if xid_bus(p) in idx})
+        on = " on " + ", ".join("GPU%d" % i for i in gpus) if gpus else ""
+        lower = "the OC of %s" % ", ".join("GPU%d" % i for i in gpus) if gpus else "the OC of this algo"
+        log.error("GPU error%s while mining %s (%s): %s, restarting it on the same pool. "
+                  "Lower %s; reboot the rig if the hashrate does not come back", on, key, what, why, lower)
         now = time.time()
         if now - getattr(self, "gpu_msg_at", 0) >= self.GPU_MSG_SEC:
             self.gpu_msg_at = now
-            hive_message("danger", "hiveswitch: GPU error while mining %s (%s), %s, miner restarted. "
-                         "Lower the OC; reboot if it does not recover" % (key, what, why))
+            hive_message("danger", "hiveswitch: GPU error%s while mining %s (%s), %s, miner restarted. "
+                         "Lower %s; reboot if it does not recover" % (on, key, what, why, lower))
         return True
 
     def check_pool(self, now):
@@ -3975,6 +3998,12 @@ class Daemon(object):
             return
         old = self.state.get("gpu_signature")
         if old and old != sig:
+            cur, prev = sig.split(";"), old.split(";")
+            if len(cur) < len(prev) and all(g in prev for g in cur):
+                # a GPU missing (hung, fell off the bus): not a hardware change, keep everything
+                log.warning("%d GPU(s) seen instead of %d: measured hashrates kept (reboot the rig if a GPU hung)",
+                            len(cur), len(prev))
+                return
             log.warning("GPUs or driver changed, measured hashrates reset (benchmarks will run again)")
             self.state["measured"] = {}
             self.state.pop("bench_failed", None)
@@ -4546,8 +4575,8 @@ class Daemon(object):
             self.xid_mark = max(x[0] for x in new)
             t["xids"] += len(new)
             idx = {b: i for i, b in enumerate(t["buses"])}
-            bad = {idx[xid_bus(pci)] for _, pci, _ in new if xid_bus(pci) in idx}
-            log.warning("OC tune: GPU error %s", ", ".join("Xid %d on %s" % (c, p) for _, p, c in new))
+            bad = {idx[xid_bus(pci)] for _, pci, _ in xid_culprits(new) if xid_bus(pci) in idx}
+            log.warning("OC tune: GPU error %s", xid_text(new, t["buses"]))
             fatal = [(p, c) for _, p, c in new if c in self.XID_FATAL]
             if fatal:  # the GPU is gone until a reboot: another step would only make it worse
                 tu = t["tuner"]
@@ -4827,7 +4856,7 @@ class Daemon(object):
         buses = gpu_buses()
         idx = {b: i for i, b in enumerate(buses)}
         n = len(buses) or 1
-        bad = sorted({idx[xid_bus(p)] for _, p, _ in new if xid_bus(p) in idx}) or list(range(n))
+        bad = sorted({idx[xid_bus(p)] for _, p, _ in xid_culprits(new) if xid_bus(p) in idx}) or list(range(n))
         what = xid_text(new, buses)
         old_sig = self.oc_sig(key)
         steps = entry.get("steps") or []

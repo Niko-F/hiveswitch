@@ -626,6 +626,27 @@ class DaemonFailover(unittest.TestCase):
             hs.time.time = real_time
             hs.gpu_xids, hs.gpu_buses, hs.hive_message = saved
 
+    def test_gpu_error_names_the_culprit(self):
+        """Xid 109 on GPU0 is followed by Xid 31 on the 3 others (one CUDA context): GPU0 is named."""
+        buses = [3, 4, 34, 35]
+        xids = [(10.0, "0000:03:00", 109), (11.0, "0000:04:00", 31), (11.0, "0000:22:00", 31), (11.0, "0000:23:00", 31)]
+        self.assertEqual(hs.xid_culprits(xids), xids[:1])
+        self.assertEqual(hs.xid_text(xids, buses), "Xid 109 on 03:00 (GPU0); Xid 31 on 3 other GPUs follows from it")
+        self.assertEqual(hs.xid_text(xids[1:2], buses), "Xid 31 on 04:00 (GPU1)")  # only Xid 31: it is the cause
+        self.assertEqual(hs.xid_culprits(xids[1:]), xids[1:])
+        d = self.d
+        saved = (hs.gpu_xids, hs.gpu_buses, hs.hive_message)
+        msgs = []
+        try:
+            hs.gpu_xids = lambda: [(d.xid_mark + 1, p, c) for _, p, c in xids]
+            hs.gpu_buses = lambda: buses
+            hs.hive_message = lambda level, text: msgs.append(text)
+            self.assertTrue(d.check_gpu_errors("PRL"))
+            self.assertIn("GPU error on GPU0 while mining PRL", msgs[0])
+            self.assertIn("Lower the OC of GPU0", msgs[0])
+        finally:
+            hs.gpu_xids, hs.gpu_buses, hs.hive_message = saved
+
     def test_gpu_messages_rate_limited(self):
         d = self.d
         hs.time.time, real_time = (lambda: FakeChild.now), hs.time.time
@@ -1001,6 +1022,37 @@ class Benchmark(unittest.TestCase):
         hs.gpu_signature = lambda: "RTX 4090|560"
         d2 = hs.Daemon(self.cfg, 0)
         self.assertEqual(d2.state["measured"], {})
+
+    def test_gpu_missing_keeps_measures(self):
+        d = self.run_bench(180000.0)
+        d.state["gpu_signature"] = "RTX 3080|550;RTX 3080|550;RTX 3080|550"
+        hs.save_json(d.state_path, d.state)
+        hs.gpu_signature = lambda: "RTX 3080|550;RTX 3080|550"   # one GPU hung: not a change
+        d2 = hs.Daemon(self.cfg, 0)
+        self.assertNotEqual(d2.state["measured"], {})
+        self.assertEqual(d2.state["gpu_signature"].count(";"), 2)   # the full list is kept
+        hs.gpu_signature = lambda: ""                               # nvidia-smi error: ignored
+        self.assertNotEqual(hs.Daemon(self.cfg, 0).state["measured"], {})
+
+    def test_gpu_signature_rejects_errors(self):
+        saved = (hs.shutil.which, hs.subprocess.run)
+        hs.gpu_signature = self.saved[4]   # the real one (setUp fakes it)
+        class R(object):
+            def __init__(self, out, code=0):
+                self.stdout, self.returncode = out, code
+        try:
+            hs.shutil.which = lambda name: "/usr/bin/nvidia-smi"
+            hs.subprocess.run = lambda *a, **k: R("NVIDIA GeForce RTX 3080, 580.173.02\nNVIDIA GeForce RTX 3080, 580.173.02\n")
+            self.assertEqual(hs.gpu_signature(), "NVIDIA GeForce RTX 3080, 580.173.02;NVIDIA GeForce RTX 3080, 580.173.02")
+            hs.subprocess.run = lambda *a, **k: R("NVIDIA GeForce RTX 3080, 580.173.02\n"
+                                                  "Unable to determine the device handle for GPU0000:03:00.0: Unknown Error\n")
+            self.assertEqual(hs.gpu_signature(), "")
+            hs.subprocess.run = lambda *a, **k: R("NVIDIA GeForce RTX 3080, 580.173.02\n", 15)
+            self.assertEqual(hs.gpu_signature(), "")
+            hs.subprocess.run = lambda *a, **k: R("No devices were found\n", 6)
+            self.assertEqual(hs.gpu_signature(), "")
+        finally:
+            hs.shutil.which, hs.subprocess.run = saved
 
     def test_disabled(self):
         import json
